@@ -1,0 +1,223 @@
+"""lib/pr_review.py の、push の落ち着き待ちと、同じ差分のレビュー結果の使い回しを確かめる。
+
+    python3 -m unittest discover -s tests
+
+GitHub と claude は呼ばない（呼ぶ関数は差し替える）。記録は一時ディレクトリに書く。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import pr_review as m  # noqa: E402
+
+SHA_A, SHA_B, SHA_OLD = "a" * 40, "b" * 40, "0" * 40
+
+
+def minutes_ago(minutes: float) -> str:
+    return (m.now() - dt.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+
+def github_pr(head_sha: str, base: str = "master") -> dict:
+    return {"html_url": "https://github.com/org/app/pull/1", "title": "t", "user": {"login": "me"},
+            "base": {"ref": base, "sha": "c" * 40}, "head": {"ref": "topic", "sha": head_sha}}
+
+
+class Base(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = Path(tempfile.mkdtemp())
+        self.patches = [
+            mock.patch.object(m, "REVIEWS_DIR", tmp / "reviews"),
+            mock.patch.object(m, "WORK_DIR", tmp / "work"),
+            mock.patch.object(m, "RUN_STATUS_FILE", tmp / "run_status.json"),
+            mock.patch.object(m, "LAST_RUN_FILE", tmp / "last_run.json"),
+            mock.patch.object(m, "MY_PRS_SETTLE_MINUTES", 30),
+            mock.patch.object(m, "log", lambda message: None),
+        ]
+        for p in self.patches:
+            p.start()
+        (tmp / "reviews").mkdir()
+        (tmp / "work").mkdir()
+        self.claude_calls = 0
+        self.diffs: dict[int, str] = {}
+        mock.patch.object(m, "fetch_diff", lambda repo, number, base, head: self.diffs.get(number, "same diff\n")).start()
+        mock.patch.object(m, "prepare_workdir", lambda work, rec, login, diff, rerun=False: diff.count("\n")).start()
+        mock.patch.object(m, "run_claude", self.fake_claude).start()
+
+    def tearDown(self) -> None:
+        mock.patch.stopall()
+
+    def fake_claude(self, work, prompt):
+        self.claude_calls += 1
+        result = {"summary_points": ["s"], "findings": [], "changes_since_previous": "前回の指摘は直った"}
+        return result, {"num_turns": 1, "duration_ms": 1, "models": [], "permission_denials": 0}
+
+    def make(self, number: int, role: str = m.ROLE_AUTHOR, head: str = SHA_A, seen: str | None = None,
+             reviews: list | None = None) -> tuple[Path, dict]:
+        rec = m.new_record("app", number, role)
+        m.apply_pr(rec, github_pr(head))
+        rec["head_seen_at"] = seen or minutes_ago(60)
+        rec["first_seen_at"] = f"2026-11-30T10:{number:02d}:00+09:00"
+        rec["reviews"] = reviews or []
+        path = m.record_path("app", number)
+        m.write_json(path, rec)
+        return path, rec
+
+
+class SettleTest(Base):
+    def test_head_seen_at_is_set_only_when_head_changes(self):
+        rec = m.new_record("app", 1, m.ROLE_AUTHOR)
+        m.apply_pr(rec, github_pr(SHA_A))
+        self.assertIn("head_seen_at", rec)
+        rec["head_seen_at"] = "FIXED"
+        m.apply_pr(rec, github_pr(SHA_A))
+        self.assertEqual(rec["head_seen_at"], "FIXED")
+        m.apply_pr(rec, github_pr(SHA_B))
+        self.assertNotEqual(rec["head_seen_at"], "FIXED")
+
+    def test_own_pr_waits_until_head_settles(self):
+        _, rec = self.make(1, seen=minutes_ago(5))
+        self.assertFalse(m.needs_review(rec))
+        self.assertEqual(m.pr_status(rec), "settling")
+        rec["head_seen_at"] = minutes_ago(27)
+        self.assertEqual(m.pr_status(rec), "settling")
+        rec["head_seen_at"] = minutes_ago(29)  # 15 分ごとの起動のずれを見込んで 2 分早める
+        self.assertTrue(m.needs_review(rec))
+        self.assertEqual(m.pr_status(rec), "pending")
+
+    def test_short_settle_time_still_waits(self):
+        with mock.patch.object(m, "MY_PRS_SETTLE_MINUTES", 2):
+            _, rec = self.make(1, seen=minutes_ago(0.5))
+            self.assertIsNotNone(m.settle_until(rec))
+
+    def test_settle_disabled_or_not_applicable(self):
+        _, rec = self.make(1, seen=minutes_ago(1))
+        with mock.patch.object(m, "MY_PRS_SETTLE_MINUTES", 0):
+            self.assertIsNone(m.settle_until(rec))
+        legacy = dict(rec)
+        legacy.pop("head_seen_at")  # この仕組みを入れる前の記録
+        self.assertIsNone(m.settle_until(legacy))
+        _, requested = self.make(2, role=m.ROLE_REVIEWER, seen=minutes_ago(1))
+        self.assertIsNone(m.settle_until(requested))
+
+    def test_returning_to_reviewed_sha_is_not_shown_as_settling(self):
+        reviews = [{"sha": SHA_A, "reviewed_at": m.now_iso(), "result": {}},
+                   {"sha": SHA_B, "reviewed_at": m.now_iso(), "result": {}}]
+        _, rec = self.make(1, head=SHA_A, seen=minutes_ago(1), reviews=reviews)
+        self.assertFalse(m.needs_review(rec))
+        self.assertNotEqual(m.pr_status(rec), "settling")
+
+
+class ReuseTest(Base):
+    def test_same_diff_is_reused_without_claude(self):
+        p1, r1 = self.make(10)
+        self.assertEqual(m.review_one(p1, r1, "me"), "reviewed")
+        p2, r2 = self.make(11)
+        self.assertEqual(m.review_one(p2, r2, "me"), "reused")
+        self.assertEqual(self.claude_calls, 1)
+        saved = m.load_record(p2)["reviews"][-1]
+        self.assertEqual(saved["reused_from"], "app#10")
+        self.assertEqual(m.pr_status(m.load_record(p2)), "reviewed")
+
+    def test_reuse_of_reuse_points_to_the_original(self):
+        for number in (10, 11, 12):
+            path, rec = self.make(number)
+            m.review_one(path, rec, "me")
+        self.assertEqual(m.load_record(m.record_path("app", 12))["reviews"][-1]["reused_from"], "app#10")
+
+    def test_not_reused(self):
+        p1, r1 = self.make(10)
+        m.review_one(p1, r1, "me")
+        self.diffs[11] = "other diff\n"  # 同じ SHA でも、base 側の分岐点が違えば差分が違う
+        _, r11 = self.make(11)
+        _, r12 = self.make(12, role=m.ROLE_REVIEWER)
+        p13, r13 = self.make(13)
+        self.assertEqual(m.review_one(m.record_path("app", 11), r11, "me"), "reviewed")
+        self.assertEqual(m.review_one(m.record_path("app", 12), r12, "me"), "reviewed")
+        self.assertEqual(m.review_one(p13, r13, "me", rerun=True), "reviewed")
+        with mock.patch.object(m, "review_inputs_hash", lambda: "changed prompt"):
+            p14, r14 = self.make(14)
+            self.assertEqual(m.review_one(p14, r14, "me"), "reviewed")  # 指示やスキーマが変わったら使い回さない
+        self.assertEqual(self.claude_calls, 5)
+
+    def test_changes_since_previous_is_dropped_when_previous_differs(self):
+        old = [{"sha": SHA_OLD, "reviewed_at": m.now_iso(), "result": {}}]
+        p1, r1 = self.make(10, reviews=list(old))
+        m.review_one(p1, r1, "me")
+        p2, r2 = self.make(11)  # 前回のレビューが無い
+        m.review_one(p2, r2, "me")
+        self.assertIsNone(m.load_record(p2)["reviews"][-1]["result"]["changes_since_previous"])
+        p3, r3 = self.make(12, reviews=list(old))  # 前回が同じ
+        m.review_one(p3, r3, "me")
+        self.assertEqual(m.load_record(p3)["reviews"][-1]["result"]["changes_since_previous"], "前回の指摘は直った")
+        self.assertEqual(m.load_record(p1)["reviews"][-1]["result"]["changes_since_previous"], "前回の指摘は直った")
+
+    def test_reuse_only_skips_without_claude(self):
+        self.diffs[11] = "other diff\n"
+        p1, r1 = self.make(10)
+        m.review_one(p1, r1, "me")
+        p2, r2 = self.make(11)
+        self.assertEqual(m.review_one(p2, r2, "me", reuse_only=True), "skipped")
+        self.assertEqual(self.claude_calls, 1)
+        self.assertEqual(m.load_record(p2)["reviews"], [])
+
+    def test_fetch_failure_counts_as_attempt(self):
+        def boom(*args):
+            raise m.StepError("boom")
+        p1, r1 = self.make(10)
+        with mock.patch.object(m, "fetch_diff", boom):
+            self.assertEqual(m.review_one(p1, r1, "me"), "failed")
+        self.assertEqual(m.load_record(p1)["attempts"], {SHA_A: 1})
+
+
+class RunOnceTest(Base):
+    def run_once(self, limit: int = 5) -> None:
+        with mock.patch.object(m, "my_login", lambda: "me"), mock.patch.object(m, "my_teams", lambda: []), \
+                mock.patch.object(m, "sync", lambda login, teams: (0, 0, 0)), \
+                mock.patch.object(m, "cleanup_qa_workdirs", lambda: None), mock.patch.object(m, "render", lambda *a, **k: None):
+            args = argparse.Namespace(only=None, again=False, add_target=None, dry_run=False, limit=limit)
+            m.run_once(args, m.now_iso())
+
+    def reviewed_numbers(self) -> list[int]:
+        return sorted(r["number"] for _, r in m.all_records() if r["reviews"])
+
+    def test_reuse_is_not_counted_against_the_limit(self):
+        for number in range(1, 9):  # 1〜3 は同じ差分（2 と 3 は 1 を使い回す）
+            self.diffs[number] = "same\n" if number <= 3 else f"diff {number}\n"
+            self.make(number)
+        self.run_once(limit=5)
+        self.assertEqual(self.claude_calls, 5)
+        self.assertEqual(self.reviewed_numbers(), [1, 2, 3, 4, 5, 6, 7])
+
+    def test_reuse_continues_after_the_limit(self):
+        for number in range(1, 4):
+            self.diffs[number] = f"diff {number}\n"
+            self.make(number)
+        self.make(4)  # 1 と同じ head・同じ差分（後ろに並ぶ）
+        self.diffs[4] = "diff 1\n"
+        self.run_once(limit=1)
+        self.assertEqual(self.claude_calls, 1)
+        self.assertEqual(self.reviewed_numbers(), [1, 4])
+
+    def test_settling_pr_is_reused_without_waiting_but_not_reviewed(self):
+        self.diffs[1] = self.diffs[2] = "same\n"
+        self.make(1)
+        self.run_once()
+        self.make(2, seen=minutes_ago(1))  # 後から作った、同じ差分の PR（落ち着き待ち）
+        self.diffs[3] = "diff 3\n"
+        self.make(3, seen=minutes_ago(1))  # 使い回せない落ち着き待ちの PR
+        self.run_once()
+        self.assertEqual(self.claude_calls, 1)
+        self.assertEqual(self.reviewed_numbers(), [1, 2])
+        self.assertEqual(m.pr_status(m.load_record(m.record_path("app", 3))), "settling")
+
+
+if __name__ == "__main__":
+    unittest.main()
