@@ -24,6 +24,9 @@
     --ok-bg: #e8f5e9;
     --warn-bg: #fff8e1;
     --code-bg: #eef1f6;
+    --side: #eceef2;
+    --hover: rgba(0, 0, 0, .05);
+    --selected: #dde4f0;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -45,6 +48,9 @@
       --ok-bg: #1e3321;
       --warn-bg: #3a331a;
       --code-bg: #262c36;
+      --side: #111419;
+      --hover: rgba(255, 255, 255, .05);
+      --selected: #263044;
     }
   }
   * { box-sizing: border-box; }
@@ -55,7 +61,6 @@
     color: var(--fg);
     font: 14px/1.7 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
   }
-  main { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
   a { color: var(--accent); }
   code {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -65,42 +70,103 @@
     border-radius: 4px;
     word-break: break-all;
   }
-  h1 { font-size: 20px; margin: 0 0 4px; }
   .sub { color: var(--muted); font-size: 12px; }
   .banner { margin: 12px 0; padding: 10px 12px; border-radius: 8px; background: var(--must-bg); color: var(--must); white-space: pre-wrap; }
   .banner.info { background: var(--q-bg); color: var(--q); }
   .banner .btn { margin-left: 8px; }
-  .head { display: flex; gap: 8px 16px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
-  .runbox { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: flex-end; margin-top: 4px; }
-  .run-status { font-size: 12px; color: var(--muted); }
   .btn { font: inherit; font-size: 13px; line-height: 1.6; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 2px 12px; cursor: pointer; white-space: nowrap; }
   .btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
   .btn:disabled { opacity: .5; cursor: default; }
   .btn.small { font-size: 12px; padding: 0 10px; }
-  .tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 16px; border-bottom: 1px solid var(--border); }
-  .tab { display: inline-flex; gap: 6px; align-items: center; background: none; border: none; border-bottom: 2px solid transparent; margin-bottom: -1px; padding: 8px 14px; font: inherit; font-weight: 600; color: var(--muted); cursor: pointer; white-space: nowrap; }
+  /* ---- 全体: 左に PR の一覧、右に選んだ PR の詳細（それぞれ別にスクロールする） ---- */
+  .app { display: grid; grid-template-columns: 320px minmax(0, 1fr); height: 100vh; }
+  .side { display: flex; flex-direction: column; min-height: 0; background: var(--side); border-right: 1px solid var(--border); }
+  .side-top { padding: 14px 14px 8px; display: flex; flex-direction: column; gap: 10px; border-bottom: 1px solid var(--border); }
+  .brand { font-size: 16px; font-weight: 700; }
+  .detail { overflow-y: auto; min-width: 0; }
+  .detail-inner { max-width: 960px; margin: 0 auto; padding: 20px 24px 64px; }
+  .runbox { display: flex; flex-direction: column; gap: 6px; }
+  .runbox .runrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .run-status { font-size: 12px; color: var(--muted); }
+  .runform { display: flex; gap: 6px; align-items: center; }
+  .runform input { flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; }
+  .tabs { display: flex; gap: 2px; background: var(--code-bg); border-radius: 8px; padding: 2px; }
+  .tab { flex: 1; display: inline-flex; gap: 4px; align-items: center; justify-content: center; background: none; border: none; border-radius: 6px; padding: 4px 6px; font: inherit; font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; white-space: nowrap; }
   .tab:hover { color: var(--fg); }
-  .tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
-  .tcount { font-size: 11px; line-height: 1.6; padding: 0 7px; border-radius: 999px; background: var(--code-bg); color: var(--muted); }
+  .tab[aria-selected="true"] { background: var(--card); color: var(--fg); box-shadow: 0 1px 2px rgba(0, 0, 0, .08); }
+  .tcount { font-size: 10px; line-height: 1.6; padding: 0 6px; border-radius: 999px; background: var(--border); color: var(--muted); }
   .tcount.unread { background: var(--accent); color: var(--card); }
-  .counters { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
-  .counter { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; min-width: 110px; }
-  .counter b { display: block; font-size: 20px; }
-  .counter span { color: var(--muted); font-size: 12px; }
-  .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0 16px; }
-  .toolbar label { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); }
-  select { font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; }
+  .counters { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
+  .counter b { color: var(--fg); margin-right: 3px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; }
+  .toolbar label { display: inline-flex; gap: 4px; align-items: center; color: var(--muted); }
+  .toolbar select { max-width: 150px; }
+  select { font: inherit; font-size: 12px; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 2px 4px; }
 
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; margin-bottom: 14px; }
-  .card.confirmed { opacity: .55; }
+  /* 一覧 */
+  .pr-list { flex: 1; overflow-y: auto; padding: 6px 8px 24px; }
+  .group { font-size: 11px; font-weight: 600; color: var(--muted); padding: 10px 8px 4px; letter-spacing: .04em; }
+  .pr-item { display: flex; gap: 8px; align-items: flex-start; width: 100%; text-align: left; background: none; border: none; border-radius: 8px; padding: 7px 8px; font: inherit; color: var(--fg); cursor: pointer; }
+  .pr-item:hover { background: var(--hover); }
+  .pr-item.selected { background: var(--selected); }
+  .pr-item.confirmed .pr-item-title, .pr-item.inactive .pr-item-title { color: var(--muted); font-weight: 400; }
+  .pr-item-body { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .pr-item-title { font-size: 13px; font-weight: 600; line-height: 1.45; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-word; }
+  .pr-item-meta { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .pr-item-meta .counts { margin-left: 0; }
+  .pr-item-meta .lv, .pr-item-meta .ms { font-size: 10px; padding: 0 4px; }
+  .dot { flex-shrink: 0; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: var(--border); }
+  .dot.unread { background: var(--accent); }
+  .dot.waiting { background: var(--imo); }
+  .dot.failed { background: var(--must); }
+  .dot.done { background: var(--ok); opacity: .5; }
+  .dot.closed { background: transparent; border: 1px solid var(--muted); }
+  .dot.running { background: var(--q); animation: pulse 1s infinite alternate; }
+
+  /* 詳細 */
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px 22px; }
+  .title { font-size: 18px; font-weight: 700; word-break: break-word; line-height: 1.5; }
+  .review-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .review-head h2 { font-size: 14px; margin: 0; }
+
+  /* 図解 */
+  .diagram { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+  .diagram svg { display: block; max-width: none; }
+  .dg-node rect { fill: var(--card); stroke: var(--muted); stroke-width: 1.2; }
+  .dg-n-added rect { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.6; }
+  .dg-n-modified rect { fill: var(--imo-bg); stroke: var(--imo); stroke-width: 1.6; }
+  .dg-n-removed rect { fill: var(--must-bg); stroke: var(--must); stroke-width: 1.6; stroke-dasharray: 4 3; }
+  a:hover .dg-node rect { stroke: var(--accent); stroke-width: 2; }
+  .dg-label { font: 600 13px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif; fill: var(--fg); }
+  .dg-n-removed .dg-label { text-decoration: line-through; }
+  .dg-sub { font: 11px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif; fill: var(--muted); }
+  .dg-edge { fill: none; stroke: var(--muted); stroke-width: 1.3; }
+  .dg-edge.dg-e-added { stroke: var(--ok); stroke-width: 2; }
+  .dg-edge.dg-e-removed { stroke: var(--must); stroke-dasharray: 5 4; }
+  .dg-arrow { fill: var(--muted); }
+  .dg-arrow.dg-e-added { fill: var(--ok); }
+  .dg-arrow.dg-e-removed { fill: var(--must); }
+  .dg-elabel { font: 11px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif; fill: var(--muted); }
+  .dg-elabel-bg { fill: var(--bg); }
+  .dg-legend { display: flex; gap: 6px 12px; flex-wrap: wrap; align-items: center; font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .dg-legend-edge { display: inline-flex; gap: 4px; align-items: center; }
+  .dg-line { display: inline-block; width: 22px; border-top: 2px solid var(--ok); }
+  .dg-line.dg-e-removed { border-top: 2px dashed var(--must); }
+  .dg-chip { display: inline-block; font-size: 11px; line-height: 1.6; padding: 0 6px; border-radius: 4px; border: 1px solid var(--muted); color: var(--muted); margin-right: 6px; }
+  .dg-chip.dg-n-added { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+  .dg-chip.dg-n-modified { background: var(--imo-bg); color: var(--imo); border-color: var(--imo); }
+  .dg-chip.dg-n-removed { background: var(--must-bg); color: var(--must); border-color: var(--must); }
+  .dg-notes { list-style: none; margin: 8px 0 0; padding: 0; }
+  .dg-notes li { margin: 3px 0; }
+
+
   .card-head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; }
-  .title { font-size: 15px; font-weight: 600; word-break: break-word; line-height: 1.5; }
   .title .num { color: var(--muted); font-weight: 400; margin-right: 6px; }
   .meta { color: var(--muted); font-size: 12px; margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
   .badge { display: inline-block; font-size: 11px; line-height: 1.6; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
   .badge.via { background: var(--code-bg); }
   .st-reviewed { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
-  .st-pending, .st-pending_update, .st-pending_rerequest, .st-retrying { background: var(--warn-bg); border-color: transparent; }
+  .st-pending, .st-pending_update, .st-pending_rerequest, .st-retrying, .st-settling { background: var(--warn-bg); border-color: transparent; }
   .badge.rereq { background: var(--q-bg); color: var(--q); border-color: transparent; }
   .ms { display: inline-block; font-size: 11px; font-weight: 700; line-height: 1.6; padding: 0 6px; border-radius: 4px; white-space: nowrap; }
   .ms-not_fixed { background: var(--must-bg); color: var(--must); }
@@ -117,8 +183,6 @@
   .st-inactive { color: var(--muted); }
   .st-running { background: var(--q-bg); color: var(--q); border-color: transparent; }
   .st-outdated { background: var(--warn-bg); border-color: transparent; }
-  .runform { display: flex; gap: 6px; align-items: center; }
-  .runform input { font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; width: 300px; max-width: 60vw; }
   .card-side { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex-shrink: 0; }
   .risk-high { background: var(--must-bg); color: var(--must); border-color: transparent; }
   .risk-medium { background: var(--imo-bg); color: var(--imo); border-color: transparent; }
@@ -182,34 +246,49 @@
   .empty { color: var(--muted); padding: 32px 0; text-align: center; }
   .older { margin-top: 12px; border-left: 3px solid var(--border); padding-left: 12px; }
   .foot { margin-top: 14px; }
-  @media (max-width: 600px) {
+  /* 幅が狭いとき: 一覧を上に置き、高さを抑える */
+  @media (max-width: 800px) {
+    .app { display: block; height: auto; }
+    .side { border-right: none; border-bottom: 1px solid var(--border); }
+    .pr-list { max-height: 45vh; }
+    .detail { overflow: visible; }
+    .detail-inner { padding: 16px; }
     .card-head { flex-direction: column; }
     .card-side { flex-direction: row; align-items: center; }
   }
 </style>
 </head>
 <body>
-<main>
-  <div class="head">
-    <div>
-      <h1>PR 自動レビュー</h1>
-      <div class="sub" id="sub"></div>
+<div class="app">
+  <!-- 左: PR の一覧。タブ・フィルタ・今すぐ実行もここに置く -->
+  <aside class="side">
+    <div class="side-top">
+      <div>
+        <div class="brand">PR 自動レビュー</div>
+        <div class="sub" id="sub"></div>
+      </div>
+      <!-- 今すぐ実行。server.py 経由で開いたときだけ表示する -->
+      <div class="runbox" id="runbox" hidden></div>
+      <div class="tabs" id="tabs" role="tablist"></div>
+      <div class="counters" id="counters"></div>
+      <div class="toolbar">
+        <label>リポジトリ <select id="f-repo"></select></label>
+        <label id="f-via-wrap">依頼経路 <select id="f-via"></select></label>
+        <label><input type="checkbox" id="f-hide-confirmed"> 確認済みを隠す</label>
+        <label><input type="checkbox" id="f-show-inactive"> <span id="f-show-inactive-label"></span></label>
+      </div>
     </div>
-    <!-- 今すぐ実行。server.py 経由で開いたときだけ表示する -->
-    <div class="runbox" id="runbox" hidden></div>
-  </div>
-  <div id="banner"></div>
-  <div id="run-note"></div>
-  <div class="tabs" id="tabs" role="tablist"></div>
-  <div class="counters" id="counters"></div>
-  <div class="toolbar">
-    <label>リポジトリ <select id="f-repo"></select></label>
-    <label id="f-via-wrap">依頼経路 <select id="f-via"></select></label>
-    <label><input type="checkbox" id="f-hide-confirmed"> 確認済みを隠す</label>
-    <label><input type="checkbox" id="f-show-inactive"> <span id="f-show-inactive-label"></span></label>
-  </div>
-  <div id="list"></div>
-</main>
+    <nav class="pr-list" id="list" aria-label="PR の一覧"></nav>
+  </aside>
+  <!-- 右: 選んだ PR の詳細 -->
+  <main class="detail" id="detail-wrap">
+    <div class="detail-inner">
+      <div id="banner"></div>
+      <div id="run-note"></div>
+      <div id="detail"></div>
+    </div>
+  </main>
+</div>
 
 <!-- データは pr_review.py が埋め込む。< > & は \u 形式にエスケープ済み -->
 <script id="data" type="application/json">/*__DATA__*/null</script>
@@ -278,15 +357,21 @@
     retrying: '失敗（次の回に再試行）',
     failed: '失敗（再試行の上限）',
     outdated: '新しい push あり（ボタンでレビュー）',
+    settling: 'push の落ち着き待ち',
     inactive: '依頼が外れた',
   };
   // 自分の PR・個別に頼んだ PR の inactive は「依頼が外れた」ではなく、クローズ（マージ）されたもの
-  const statusLabel = (pr) => (pr.status === 'inactive' && roleOf(pr) !== 'reviewer' ? 'クローズ済み' : STATUS[pr.status] || pr.status);
+  const statusLabel = (pr) => {
+    if (pr.status === 'inactive' && roleOf(pr) !== 'reviewer') return 'クローズ済み';
+    // 自分の PR は、push が落ち着くまで自動ではレビューしない。いつからレビューするかを出す
+    if (pr.status === 'settling' && pr.settle_until) return `push の落ち着き待ち（${fmt(pr.settle_until)} 以降にレビュー）`;
+    return STATUS[pr.status] || pr.status;
+  };
   // タブ。PR の role（reviewer / author / manual）で分ける。role を持たない記録は、自分の PR を扱う前の版で作った依頼された PR
   const TABS = [
-    { id: 'reviewer', label: 'レビュー依頼', activeLabel: '依頼中', showInactiveLabel: '依頼が外れた PR も表示', empty: 'まだレビュー依頼はありません。' },
-    { id: 'author', label: '自分の PR', activeLabel: 'オープン中', showInactiveLabel: 'クローズした PR も表示', empty: 'オープン中の自分の PR はありません。' },
-    { id: 'manual', label: '個別レビュー', activeLabel: 'オープン中', showInactiveLabel: 'クローズした PR も表示', empty: 'URL を貼ってレビューした PR はありません。' },
+    { id: 'reviewer', label: 'レビュー依頼', activeLabel: '依頼中', showInactiveLabel: '依頼が外れた PR も表示', inactiveLabel: '依頼が外れた', empty: 'まだレビュー依頼はありません。' },
+    { id: 'author', label: '自分の PR', activeLabel: 'オープン中', showInactiveLabel: 'クローズした PR も表示', inactiveLabel: 'クローズ済み', empty: 'オープン中の自分の PR はありません。' },
+    { id: 'manual', label: '個別レビュー', activeLabel: 'オープン中', showInactiveLabel: 'クローズした PR も表示', inactiveLabel: 'クローズ済み', empty: 'URL を貼ってレビューした PR はありません。' },
   ];
   const roleOf = (pr) => pr.role || 'reviewer';
   // 自分の PR のレビューを無効にしていて記録も無ければ、そのタブを出さない（以前と同じ見た目になる）。
@@ -304,8 +389,13 @@
   const drafts = {};      // 書きかけの質問
   const inflight = {};    // 答えを受け取っている途中の質問
   const qaErrors = {};
-  const openQa = new Set();
-  const detailsOpen = {}; // レビュー結果の開閉を、描き直しても保つ
+  const closedQa = new Set(); // 質問欄を閉じた PR（既定は開いておく）
+  const openDetails = new Set(); // 開いた <details>（描き直しても開いたままにする）
+  const keepOpen = (node, id) => {
+    node.open = openDetails.has(id);
+    node.addEventListener('toggle', () => { if (node.open) openDetails.add(id); else openDetails.delete(id); });
+    return node;
+  };
 
   async function loadConversations() {
     if (!qa) return;
@@ -422,7 +512,7 @@
     const key = prKey(pr);
     const loc = f.line ? `${f.file}:${f.line}` : f.file;
     drafts[key] = `> ${index + 1}. [${LEVEL_LABEL[f.level] || f.level}] ${loc} ${f.title}\n\n`;
-    openQa.add(key);
+    closedQa.delete(key);
     render();
     const ta = [...document.querySelectorAll('[data-qa-input]')].find((n) => n.dataset.qaInput === key);
     if (ta) {
@@ -439,10 +529,10 @@
     const older = convs.filter((c) => c !== current);
     const st = inflight[key];
     const count = current ? current.messages.filter((x) => x.role === 'user').length : 0;
-    const open = openQa.has(key) || !!st;
+    const open = !closedQa.has(key) || !!st;
     const toggle = h('button', {
       class: 'linkbtn qa-toggle', type: 'button',
-      onclick: () => { if (open) openQa.delete(key); else openQa.add(key); render(); },
+      onclick: () => { if (open) closedQa.add(key); else closedQa.delete(key); render(); },
     }, `${open ? '▾' : '▸'} Claude に質問${count ? `（${count} 件）` : ''}`);
     if (!open) return h('div', { class: 'qa' }, toggle);
     if (!qa) {
@@ -461,9 +551,9 @@
     const sendBtn = h('button', { class: 'primary', type: 'button', onclick: () => send(pr) }, '送信');
     sendBtn.disabled = !!st;
     return h('div', { class: 'qa' }, toggle,
-      older.length ? h('details', { class: 'older' },
+      older.length ? keepOpen(h('details', { class: 'older' },
         h('summary', { text: `前の push での会話（${older.length} 件）` }),
-        older.map((c) => h('div', {}, c.messages.map(msgNode)))) : null,
+        older.map((c) => h('div', {}, c.messages.map(msgNode)))), `${key}:older-qa`) : null,
       current ? current.messages.map(msgNode) : null,
       st ? h('div', { class: 'msg user' }, h('div', { class: 'who', text: '自分' }), st.question) : null,
       st ? streamNode(key) : null,
@@ -510,6 +600,7 @@
     reviewed: 'この PR を今すぐレビューし直します（新しい push が無くても）',
     failed: '失敗の回数を数え直して、この PR を今すぐレビューします',
     outdated: '新しい push を今すぐレビューします（個別レビューの PR は、push のたびに自動ではレビューしません）',
+    settling: 'push が落ち着くのを待たずに、この PR を今すぐレビューします',
   };
   const hhmm = (iso) => {
     const d = new Date(iso);
@@ -538,6 +629,7 @@
     const key = runningKey();
     for (const b of document.querySelectorAll('[data-run-btn]')) b.disabled = run.running;
     for (const s of document.querySelectorAll('[data-run-badge]')) s.hidden = s.dataset.runBadge !== key;
+    for (const d of document.querySelectorAll('[data-run-dot]')) d.classList.toggle('running', d.dataset.runDot === key);
   }
 
   async function fetchRun() {
@@ -694,6 +786,7 @@
   document.getElementById('sub').textContent =
     `最終更新 ${fmt(data.generated_at)}` +
     (lastRun ? ` ／ 最終実行 ${fmt(lastRun.finished_at)}（${lastRun.ok ? '成功' : '失敗'}・レビュー ${lastRun.reviewed} 件` +
+      `${lastRun.reused ? `（うち使い回し ${lastRun.reused} 件）` : ''}` +
       `${lastRun.failed ? `・失敗 ${lastRun.failed} 件` : ''}）` : '') +
     (data.login ? ` ／ ${data.login}` : '');
   if (lastRun && !lastRun.ok) {
@@ -701,20 +794,28 @@
   }
   if (qa) {
     const box = document.getElementById('runbox');
-    box.append(runStatus, urlForm, runAllBtn);
+    box.append(urlForm, h('div', { class: 'runrow' }, runAllBtn, runStatus));
     box.hidden = false;
   }
 
   // ---- タブ ----
   // URL に ?tab=author（または ?tab=reviewer・?tab=manual）を付けて開くと、そのタブを選ぶ。無ければ前回選んだタブ。
+  // ?pr=<リポジトリ>%23<番号> を付けて開くと、その PR と、その PR が入ったタブを選ぶ。
   // URL を貼ってレビューした直後は、その PR が入ったタブを開く（リポジトリ名の大文字小文字は区別しない）
-  const focusKey = String(store.get('prr:focus', '') || '').toLowerCase();
+  const findPr = (key) => (key ? data.prs.find((p) => prKey(p).toLowerCase() === String(key).toLowerCase()) : null);
+  const focusKey = store.get('prr:focus', '');
   store.set('prr:focus', null);
-  const focused = focusKey && data.prs.find((p) => prKey(p).toLowerCase() === focusKey);
   const params = new URLSearchParams(location.search);
+  const focused = findPr(focusKey) || findPr(params.get('pr'));
   const tabIds = visibleTabs.map((t) => t.id);
   let tab = [focused && roleOf(focused), params.get('tab'), store.get('prr:tab', 'reviewer')].find((id) => tabIds.includes(id)) || 'reviewer';
-  if (focused) store.set('prr:tab', tab);
+  if (focused || params.has('tab')) store.set('prr:tab', tab);
+  // 読んだ指定は保存したので URL から消す（ボタンでの実行のあとなどに読み直したとき、URL の指定へ戻らないように）
+  if (params.has('pr') || params.has('tab')) {
+    params.delete('pr');
+    params.delete('tab');
+    history.replaceState(null, '', `${location.pathname}${params.toString() ? `?${params}` : ''}${location.hash}`);
+  }
   const currentTab = () => TABS.find((t) => t.id === tab);
   const inTab = (pr) => roleOf(pr) === tab;
   const unconfirmed = (prs) => prs.filter((p) => p.status === 'reviewed' && !isConfirmed(p));
@@ -731,7 +832,8 @@
       },
       t.label,
       h('span', { class: 'tcount', title: `${t.activeLabel} ${active.length} 件`, text: String(active.length) }),
-      unread ? h('span', { class: 'tcount unread', title: `未確認 ${unread} 件`, text: `未確認 ${unread}` }) : null);
+      // サイドメニューの幅に収まるよう、未確認は数字だけにする（色と title で見分ける）
+      unread ? h('span', { class: 'tcount unread', title: `未確認 ${unread} 件`, text: String(unread) }) : null);
     }));
   }
 
@@ -739,9 +841,9 @@
     if (id === tab) return;
     tab = id;
     store.set('prr:tab', tab);
+    selected = store.get(selectedKey(), null);
     setupFilters();
     render();
-    window.scrollTo({ top: 0 });
   }
 
   // ---- フィルタ（タブごとに保存する） ----
@@ -812,6 +914,225 @@
     );
   }
 
+  // ---- 図解（レビュー結果の diagram を SVG に描く。外部のライブラリは読み込まない） ----
+  const DIAGRAM_KIND = { class: 'クラス', module: 'モジュール', function: '関数', component: 'コンポーネント', table: 'テーブル', api: 'API', job: 'ジョブ', file: 'ファイル', other: '' };
+  const DIAGRAM_EDGE = { calls: '呼び出す', inherits: '継承', includes: '取り込む', has: '持つ', uses: '使う', renders: '描画', reads: '読む', writes: '書く', other: '' };
+  const DIAGRAM_CHANGE = { added: '追加', modified: '変更', removed: '削除', unchanged: '変更なし' };
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  // SVG の要素は属性で組み立てる（文字列は textContent で入れる）
+  function svg(tag, attrs, ...children) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) if (v !== undefined && v !== null && v !== false) node.setAttribute(k, v);
+    for (const c of children.flat()) {
+      if (c === null || c === undefined || c === false) continue;
+      node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return node;
+  }
+  const measureCtx = document.createElement('canvas').getContext('2d');
+  const measureText = (text, font) => { measureCtx.font = font; return measureCtx.measureText(text).width; };
+  const blobUrl = (pr, sha, file, line) => safeUrl(`https://github.com/${data.org}/${pr.repo}/blob/${sha}/${file.split('/').map(encodeURIComponent).join('/')}${line ? `#L${line}` : ''}`);
+  let diagramSeq = 0; // 矢印の marker の id を図ごとに分ける（同じページに図が複数あるため）
+
+  // 関係図の配置を決める（左から右へ流れる層状の配置）。外部のライブラリは使わない。
+  //   1. 閉路があれば、深さ優先探索で見つけた戻りの辺を逆向きに扱って外す
+  //   2. 最長経路で列（層）を決める（呼び出す側が左、呼ばれる側が右）
+  //   3. 隣の列とのつながりの平均位置で、列の中の並びを整える（交差を減らす）
+  // measure(text, font) は文字列の幅（px）を返す関数
+  function layoutDiagram(diagram, measure) {
+    const seen = new Set();
+    const nodes = ((diagram && diagram.nodes) || []).filter((nd) => nd && nd.id && !seen.has(nd.id) && seen.add(nd.id));
+    const index = new Map(nodes.map((nd, i) => [nd.id, i]));
+    const edges = ((diagram && diagram.edges) || []).filter((e) => e && index.has(e.from) && index.has(e.to) && e.from !== e.to);
+    const n = nodes.length;
+    if (!n) return null;
+
+    const out = nodes.map(() => []);
+    edges.forEach((e, k) => out[index.get(e.from)].push({ to: index.get(e.to), k }));
+    const state = new Array(n).fill(0);
+    const reversed = new Set();
+    const dfs = (v) => {
+      state[v] = 1;
+      for (const { to, k } of out[v]) {
+        if (state[to] === 1) reversed.add(k);
+        else if (state[to] === 0) dfs(to);
+      }
+      state[v] = 2;
+    };
+    for (let v = 0; v < n; v++) if (!state[v]) dfs(v);
+    const dag = edges.map((e, k) => {
+      const a = index.get(e.from), b = index.get(e.to);
+      return reversed.has(k) ? [b, a] : [a, b];
+    });
+
+    const layer = new Array(n).fill(0);
+    const indeg = new Array(n).fill(0);
+    const adj = nodes.map(() => []);
+    for (const [a, b] of dag) { adj[a].push(b); indeg[b]++; }
+    const queue = [];
+    for (let v = 0; v < n; v++) if (!indeg[v]) queue.push(v);
+    while (queue.length) {
+      const v = queue.shift();
+      for (const w of adj[v]) {
+        layer[w] = Math.max(layer[w], layer[v] + 1);
+        if (--indeg[w] === 0) queue.push(w);
+      }
+    }
+
+    const layers = [];
+    nodes.forEach((_, v) => (layers[layer[v]] = layers[layer[v]] || []).push(v));
+    const pos = new Array(n);
+    layers.forEach((col) => col.forEach((v, i) => { pos[v] = i; }));
+    const nbrs = nodes.map(() => []);
+    for (const [a, b] of dag) { nbrs[a].push(b); nbrs[b].push(a); }
+    for (let it = 0; it < 4; it++) {
+      const order = [...layers.keys()];
+      if (it % 2) order.reverse();
+      for (const li of order) {
+        const ref = it % 2 ? li + 1 : li - 1;
+        const center = (v) => {
+          const ns = nbrs[v].filter((w) => layer[w] === ref);
+          return ns.length ? ns.reduce((s, w) => s + pos[w], 0) / ns.length : pos[v];
+        };
+        const keys = new Map(layers[li].map((v) => [v, center(v)]));
+        layers[li].sort((a, b) => keys.get(a) - keys.get(b));
+        layers[li].forEach((v, i) => { pos[v] = i; });
+      }
+    }
+
+    // 大きさと位置
+    const PAD = 12, NODE_H = 46, GAP_Y = 18, MARGIN = 16;
+    const LABEL_FONT = '600 13px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
+    const SUB_FONT = '11px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
+    const EDGE_FONT = '11px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
+    const MAX_W = 280;
+    const clipText = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+    // 箱に収まる幅で切る。文字数で切ると、名前空間付きの長いクラス名などが箱からはみ出す
+    const fit = (text, font) => {
+      const max = MAX_W - PAD * 2;
+      if (measure(text, font) <= max) return text;
+      let s = text;
+      while (s.length > 1 && measure(`${s}…`, font) > max) s = s.slice(0, -1);
+      return `${s}…`;
+    };
+    const edgeText = (e) => clipText([DIAGRAM_EDGE[e.kind], e.label].filter(Boolean).join(': '), 24);
+    // 列の間隔は、辺のラベルが収まる幅にする（狭いとラベルが両側のノードに隠れる）
+    const GAP_X = Math.min(200, Math.max(64, ...edges.map((e) => measure(edgeText(e), EDGE_FONT) + 32)));
+    const boxes = nodes.map((nd, v) => {
+      const label = fit(String(nd.label || nd.id), LABEL_FONT);
+      const file = String(nd.file || '').split('/').pop();
+      const sub = fit([DIAGRAM_KIND[nd.kind], file].filter(Boolean).join(' · '), SUB_FONT);
+      const w = Math.min(MAX_W, Math.max(96, measure(label, LABEL_FONT), measure(sub, SUB_FONT)) + PAD * 2);
+      // label は箱に収まるように切った名前。切る前の名前は fullLabel に残す（図の下の一覧とツールチップで使う）
+      return { ...nd, fullLabel: String(nd.label || nd.id), label, sub, w, h: NODE_H, layer: layer[v] };
+    });
+
+    // 辺の引き方。隣の列へ向かう辺は横向きの曲線にする。
+    // 列を飛ばす辺は間の列の箱より上を、左へ戻る辺は下を回す（まっすぐ引くと、間の列の箱や線に重なって見えなくなる）
+    const routeOf = (e) => {
+      const d = layer[index.get(e.to)] - layer[index.get(e.from)];
+      return d === 1 ? 'next' : d > 1 ? 'over' : 'back';
+    };
+    const ARC = 28, ARC_STEP = 14;
+    const overs = edges.filter((e) => routeOf(e) === 'over').length;
+    const backs = edges.filter((e) => routeOf(e) === 'back').length;
+    const top = MARGIN + (overs ? ARC + ARC_STEP * overs : 0);
+
+    const colW = layers.map((col) => Math.max(...col.map((v) => boxes[v].w)));
+    const colH = layers.map((col) => col.length * NODE_H + (col.length - 1) * GAP_Y);
+    const maxH = Math.max(...colH);
+    let x = MARGIN;
+    layers.forEach((col, li) => {
+      let y = top + (maxH - colH[li]) / 2;
+      for (const v of col) {
+        Object.assign(boxes[v], { x: x + (colW[li] - boxes[v].w) / 2, y });
+        y += NODE_H + GAP_Y;
+      }
+      x += colW[li] + GAP_X;
+    });
+    const width = x - GAP_X + MARGIN;
+
+    // 2 つの列の間（両端を含む）にある箱
+    const between = (a, b) => layers.slice(Math.min(a, b), Math.max(a, b) + 1).flat().map((v) => boxes[v]);
+    let overNo = 0, backNo = 0;
+    const lines = edges.map((e) => {
+      const s = boxes[index.get(e.from)], t = boxes[index.get(e.to)];
+      const route = routeOf(e);
+      let p0, p1, p2, p3;
+      if (route === 'next') {
+        p0 = [s.x + s.w, s.y + s.h / 2];
+        p3 = [t.x, t.y + t.h / 2];
+        const dx = (p3[0] - p0[0]) / 2;
+        p1 = [p0[0] + dx, p0[1]];
+        p2 = [p3[0] - dx, p3[1]];
+      } else {
+        const boxesBetween = between(s.layer, t.layer);
+        const yy = route === 'over'
+          ? Math.min(...boxesBetween.map((b) => b.y)) - (ARC + ARC_STEP * overNo++)
+          : Math.max(...boxesBetween.map((b) => b.y + b.h)) + (ARC + ARC_STEP * backNo++);
+        const edgeY = (b) => (route === 'over' ? b.y : b.y + b.h);
+        p0 = [s.x + s.w / 2, edgeY(s)];
+        p3 = [t.x + t.w / 2, edgeY(t)];
+        p1 = [p0[0], yy];
+        p2 = [p3[0], yy];
+      }
+      const mid = [0, 1].map((i) => (p0[i] + 3 * p1[i] + 3 * p2[i] + p3[i]) / 8);
+      const text = edgeText(e);
+      return {
+        ...e, route, text, tw: text ? measure(text, EDGE_FONT) + 8 : 0, lx: mid[0], ly: mid[1],
+        d: `M${p0.join(',')} C${p1.join(',')} ${p2.join(',')} ${p3.join(',')}`,
+      };
+    });
+    const height = top + maxH + MARGIN + (backs ? ARC + ARC_STEP * backs : 0);
+    return { nodes: boxes, edges: lines, width, height };
+  }
+
+  function diagramNode(pr, review) {
+    const dg = review.result && review.result.diagram;
+    const layout = dg && layoutDiagram(dg, measureText);
+    if (!layout) return null;
+    const id = `dg${++diagramSeq}`;
+    const edgeChange = (c) => (c === 'added' || c === 'removed' ? c : 'unchanged');
+    const nodeChange = (c) => (c in DIAGRAM_CHANGE ? c : 'unchanged');
+    const markers = ['added', 'removed', 'unchanged'].map((c) => svg('marker', {
+      id: `${id}-${c}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse',
+    }, svg('path', { d: 'M0,0 L10,5 L0,10 z', class: `dg-arrow dg-e-${c}` })));
+    const edges = layout.edges.map((e) => {
+      const c = edgeChange(e.change);
+      return svg('g', {},
+        svg('path', { d: e.d, class: `dg-edge dg-e-${c}`, 'marker-end': `url(#${id}-${c})` }),
+        e.text ? svg('rect', { x: e.lx - e.tw / 2, y: e.ly - 9, width: e.tw, height: 16, rx: 3, class: 'dg-elabel-bg' }) : null,
+        e.text ? svg('text', { x: e.lx, y: e.ly + 3.5, 'text-anchor': 'middle', class: 'dg-elabel' }, e.text) : null);
+    });
+    const nodes = layout.nodes.map((nd) => {
+      const c = nodeChange(nd.change);
+      const g = svg('g', { class: `dg-node dg-n-${c}` },
+        svg('title', {}, [nd.fullLabel, DIAGRAM_CHANGE[c], nd.file, nd.note].filter(Boolean).join('\n')),
+        svg('rect', { x: nd.x, y: nd.y, width: nd.w, height: nd.h, rx: 6 }),
+        svg('text', { x: nd.x + nd.w / 2, y: nd.y + 20, 'text-anchor': 'middle', class: 'dg-label' }, nd.label),
+        nd.sub ? svg('text', { x: nd.x + nd.w / 2, y: nd.y + 36, 'text-anchor': 'middle', class: 'dg-sub' }, nd.sub) : null);
+      // ファイルが分かるノードは、押すと GitHub でそのファイルを開く
+      const url = nd.file ? blobUrl(pr, review.sha, nd.file) : null;
+      return url ? svg('a', { href: url, target: '_blank', rel: 'noopener' }, g) : g;
+    });
+    const notes = layout.nodes.filter((nd) => nodeChange(nd.change) !== 'unchanged' && nd.note);
+    const chip = (c) => h('span', { class: `dg-chip dg-n-${c}`, text: DIAGRAM_CHANGE[c] });
+    return h('div', { class: 'section' },
+      h('h3', { text: dg.title ? `図解: ${dg.title}` : '図解' }),
+      h('div', { class: 'diagram' },
+        // 欄より広い図は 7 割までは縮めて収め、それでも収まらなければ横にスクロールする
+        svg('svg', {
+          viewBox: `0 0 ${layout.width} ${layout.height}`, role: 'img', 'aria-label': dg.title || '変更の関係図',
+          style: `width: 100%; max-width: ${layout.width}px; min-width: ${Math.round(layout.width * 0.7)}px; height: auto`,
+        },
+          svg('defs', {}, markers), edges, nodes)),
+      h('div', { class: 'dg-legend' },
+        ['added', 'modified', 'removed', 'unchanged'].map(chip),
+        h('span', { class: 'dg-legend-edge' }, h('i', { class: 'dg-line dg-e-added' }), 'この PR で増えた関係'),
+        h('span', { class: 'dg-legend-edge' }, h('i', { class: 'dg-line dg-e-removed' }), '無くなった関係')),
+      notes.length ? h('ul', { class: 'dg-notes' }, notes.map((nd) => h('li', {}, chip(nodeChange(nd.change)), h('code', { text: nd.fullLabel }), ' ', rich(nd.note)))) : null);
+  }
+
   function reviewBody(pr, review) {
     const r = review.result || {};
     const myComments = (r.my_comments_status || []).slice().sort((a, b) => MY_STATUS.indexOf(a.status) - MY_STATUS.indexOf(b.status));
@@ -825,6 +1146,7 @@
           h('span', { class: `badge risk-${r.risk}`, text: RISK[r.risk] || r.risk }),
           r.risk_reason ? h('span', { class: 'sub' }, rich(r.risk_reason)) : null),
         h('ul', { class: 'points' }, points.map((t) => h('li', {}, rich(t))))),
+      diagramNode(pr, review),
       myComments.length ? h('div', { class: 'section' },
         h('h3', { text: `自分の指摘への対応状況（${myComments.length} 件）` }),
         myComments.map((m) => myCommentNode(pr, review.sha, m))) : null,
@@ -834,8 +1156,11 @@
       (r.check_points || []).length ? h('div', { class: 'section' }, h('h3', { text: '確認ポイント' }), bullets(r.check_points)) : null,
       (r.good_points || []).length ? h('div', { class: 'section' }, h('h3', { text: '良い点' }), bullets(r.good_points)) : null,
       r.changes_since_previous ? h('div', { class: 'section' }, h('h3', { text: '前回のレビューからの変化' }), h('div', {}, rich(r.changes_since_previous))) : null,
-      h('div', { class: 'sub foot', text: `${fmt(review.reviewed_at)} に ${review.sha.slice(0, 7)} をレビュー（${review.mode === 'summary' ? `差分 ${review.diff_lines} 行のため要約中心` : '全体'}` +
-        `${review.rerun ? '・ボタンでレビューし直し' : ''}）` }),
+      h('div', { class: 'sub foot', text: review.reused_from
+        // 同じ差分をレビューした、別の自分の PR（master 向けと staging 向けなど）の結果を写したもの
+        ? `${review.sha.slice(0, 7)} は ${review.reused_from} と差分が同じため、そちらのレビュー結果（${fmt(review.source_reviewed_at)}）を使い回しています`
+        : `${fmt(review.reviewed_at)} に ${review.sha.slice(0, 7)} をレビュー（${review.mode === 'summary' ? `差分 ${review.diff_lines} 行のため要約中心` : '全体'}` +
+          `${review.rerun ? '・ボタンでレビューし直し' : ''}）` }),
     );
   }
 
@@ -893,58 +1218,143 @@
       parts.push(h('div', { class: 'error', text: `${fmt(err.at)} 新しい push のレビューに失敗しました（表示は前の push の結果です）: ${err.message}` }));
     }
     if (pr.latest) {
-      const details = h('details', {},
-        h('summary', {}, 'レビュー結果', levelCounts(pr.latest),
-          ['pending_update', 'outdated'].includes(pr.status) ? h('span', { class: 'sub', text: '（古い push に対する結果です）' }) : null,
-          pr.status === 'pending_rerequest' ? h('span', { class: 'sub', text: '（再依頼前の結果です）' }) : null),
-        reviewBody(pr, pr.latest),
-        (pr.older || []).length ? h('details', { class: 'older' },
+      parts.push(h('div', { class: 'review-head' },
+        h('h2', { text: 'レビュー結果' }), levelCounts(pr.latest),
+        ['pending_update', 'outdated', 'settling'].includes(pr.status) ? h('span', { class: 'sub', text: '（古い push に対する結果です）' }) : null,
+        pr.status === 'pending_rerequest' ? h('span', { class: 'sub', text: '（再依頼前の結果です）' }) : null));
+      parts.push(reviewBody(pr, pr.latest));
+      if ((pr.older || []).length) {
+        parts.push(keepOpen(h('details', { class: 'older' },
           h('summary', { text: `過去のレビュー（${pr.older.length} 件）` }),
-          pr.older.map((rv) => h('div', { class: 'older' }, reviewBody(pr, rv)))) : null,
-      );
-      // 未確認のものは最初から開いておき、確認済みは畳む。自分で開け閉めしたらそれを保つ
-      details.open = detailsOpen[key] ?? (!confirmed && pr.active);
-      details.addEventListener('toggle', () => { detailsOpen[key] = details.open; });
-      parts.push(details);
+          pr.older.map((rv) => h('div', { class: 'older' }, reviewBody(pr, rv)))), `${key}:older-reviews`));
+      }
+    } else {
+      parts.push(h('div', { class: 'review-head' }, h('h2', { text: 'レビュー結果' }), h('span', { class: 'sub', text: `まだありません（${statusLabel(pr)}）` })));
     }
     parts.push(qaPanel(pr));
-    return h('div', { class: `card${confirmed ? ' confirmed' : ''}` }, parts);
+    return h('div', { class: 'card' }, parts);
   }
 
-  // ---- 一覧 ----
-  function render() {
-    renderTabs();
-    const list = document.getElementById('list');
-    list.replaceChildren();
-    const prs = data.prs.filter(inTab);
-    const active = prs.filter((p) => p.active);
-    const counters = document.getElementById('counters');
-    const c = (n, label) => h('div', { class: 'counter' }, h('b', { text: String(n) }), h('span', { text: label }));
-    counters.replaceChildren(
-      c(active.length, currentTab().activeLabel),
-      c(unconfirmed(active).length, '未確認'),
-      c(active.filter((p) => ['pending', 'pending_update', 'pending_rerequest', 'retrying'].includes(p.status)).length, 'レビュー待ち'),
-      c(active.filter((p) => p.status === 'failed').length, '失敗'),
-    );
+  // ---- 一覧（左）と詳細（右） ----
+  // 選んでいる PR はタブごとにブラウザに保存する
+  const selectedKey = () => `prr:selected:${tab}`;
+  let selected = (focused && prKey(focused)) || store.get(selectedKey(), null);
+  if (focused) store.set(selectedKey(), selected);
+  let shownKey = null; // 前回の描画で詳細に出した PR。変わったら詳細を先頭から見せる
 
-    const rows = prs
+  // 一覧のまとまり（この順に並べる）: 未確認 → レビュー待ち（落ち着き待ち・失敗を含む）→ 確認済み → 依頼が外れた・クローズ済み
+  const groupOf = (p) => (!p.active ? 3 : p.status !== 'reviewed' ? 1 : isConfirmed(p) ? 2 : 0);
+
+  // 一覧に出す PR（フィルタを当て、まとまりごとに新しい順に並べる）
+  function visibleRows() {
+    return data.prs.filter(inTab)
       .filter((p) => showInactive.checked || p.active)
       .filter((p) => !repoSel.value || p.repo === repoSel.value)
       .filter((p) => tab !== 'reviewer' || !viaSel.value || (p.requested_via || []).includes(viaSel.value))
       .filter((p) => !(hideConfirmed.checked && isConfirmed(p)))
       .sort((a, b) =>
-        (b.active - a.active) ||
-        (isConfirmed(a) - isConfirmed(b)) ||
+        (groupOf(a) - groupOf(b)) ||
         String((b.latest && b.latest.reviewed_at) || b.first_seen_at || '').localeCompare(String((a.latest && a.latest.reviewed_at) || a.first_seen_at || '')));
-
-    if (!rows.length) {
-      list.append(h('div', { class: 'empty', text: prs.length ? '条件に合う PR はありません。' : currentTab().empty }));
-      return;
-    }
-    for (const pr of rows) list.append(card(pr));
   }
-  // URL の末尾に #qa を付けて開くと、質問欄をすべて開いた状態にする
-  if (location.hash === '#qa') data.prs.forEach((pr) => openQa.add(prKey(pr)));
+
+  function selectPr(pr) {
+    selected = prKey(pr);
+    store.set(selectedKey(), selected);
+    render();
+    // 描き直すと押したボタンが消えるので、選んだ項目にフォーカスを移す（キーボードで続けて操作できるように）
+    const item = document.querySelector('.pr-item.selected');
+    if (item) {
+      item.scrollIntoView({ block: 'nearest' });
+      item.focus({ preventScroll: true });
+    }
+  }
+
+  function dotClass(pr) {
+    if (!pr.active) return 'closed';
+    if (pr.status === 'failed') return 'failed';
+    if (['pending', 'pending_update', 'pending_rerequest', 'retrying', 'settling', 'outdated'].includes(pr.status)) return 'waiting';
+    return isConfirmed(pr) ? 'done' : 'unread';
+  }
+
+  function listItem(pr, isSelected) {
+    const classes = ['pr-item', isSelected && 'selected', isConfirmed(pr) && 'confirmed', !pr.active && 'inactive'].filter(Boolean).join(' ');
+    return h('button', {
+      class: classes, type: 'button', 'aria-current': isSelected ? 'true' : null,
+      title: `${prKey(pr)} ${pr.title || ''}`, onclick: () => selectPr(pr),
+    },
+    h('span', { class: `dot ${dotClass(pr)}${runningKey() === prKey(pr) ? ' running' : ''}`, 'data-run-dot': prKey(pr), title: statusLabel(pr) }),
+    h('span', { class: 'pr-item-body' },
+      h('span', { class: 'pr-item-title', text: pr.title || prKey(pr) }),
+      h('span', { class: 'pr-item-meta' },
+        h('span', { text: `${pr.repo} #${pr.number}` }),
+        pr.draft ? h('span', { text: 'draft' }) : null,
+        pr.latest ? levelCounts(pr.latest) : null,
+        // レビュー済み以外（落ち着き待ち・失敗など）は、状態も短く出す（詳しい表示は右の詳細に出る）
+        pr.active && pr.status !== 'reviewed' ? h('span', { text: STATUS[pr.status] || pr.status }) : null)));
+  }
+
+  function render() {
+    renderTabs();
+    const listEl = document.getElementById('list');
+    const detailWrap = document.getElementById('detail-wrap');
+    const listTop = listEl.scrollTop;
+    const detailTop = detailWrap.scrollTop;
+
+    const prs = data.prs.filter(inTab);
+    const active = prs.filter((p) => p.active);
+    const c = (n, label) => h('span', { class: 'counter' }, h('b', { text: String(n) }), label);
+    // 落ち着き待ちは「今すぐ実行」ではレビューしないので、レビュー待ちとは分けて数える（無いときは出さない）
+    const settling = active.filter((p) => p.status === 'settling').length;
+    document.getElementById('counters').replaceChildren(...[
+      c(active.length, currentTab().activeLabel),
+      c(unconfirmed(active).length, '未確認'),
+      c(active.filter((p) => ['pending', 'pending_update', 'pending_rerequest', 'retrying'].includes(p.status)).length, 'レビュー待ち'),
+      settling ? c(settling, '落ち着き待ち') : null,
+      c(active.filter((p) => p.status === 'failed').length, '失敗'),
+    ].filter(Boolean));
+
+    const rows = visibleRows();
+    // 選んでいる PR が無ければ（初めて開いた・クローズして消えたなど）、一覧の先頭を選ぶ。
+    // フィルタで一覧から外れても、選んでいる PR の詳細は出したままにする（確認済みにした直後に表示が飛ばないように）
+    let current = prs.find((p) => prKey(p) === selected);
+    if (!current) {
+      current = rows[0] || null;
+      selected = current && prKey(current);
+    }
+
+    listEl.replaceChildren();
+    if (!rows.length) {
+      listEl.append(h('div', { class: 'empty', text: prs.length ? '条件に合う PR はありません。' : currentTab().empty }));
+    }
+    // 「未確認」の件数は、タブの青い数字と同じ数え方（レビュー済みで、確認済みにしていない）
+    ['未確認', 'レビュー待ち', '確認済み', currentTab().inactiveLabel].forEach((label, g) => {
+      const items = rows.filter((p) => groupOf(p) === g);
+      if (!items.length) return;
+      listEl.append(h('div', { class: 'group', text: `${label}（${items.length}）` }), ...items.map((p) => listItem(p, p === current)));
+    });
+
+    document.getElementById('detail').replaceChildren(current
+      ? card(current)
+      : h('div', { class: 'empty', text: prs.length ? '左の一覧から PR を選んでください。' : currentTab().empty }));
+    listEl.scrollTop = listTop;
+    // 詳細に出す PR が変わったら（選び直した・タブを替えた・一覧から外したなど）、先頭から見せる
+    const key = current ? prKey(current) : null;
+    detailWrap.scrollTop = key === shownKey ? detailTop : 0;
+    shownKey = key;
+  }
+
+  // j / k で一覧の次・前の PR を選ぶ（入力欄にいるときは何もしない）
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || (e.key !== 'j' && e.key !== 'k')) return;
+    const el = document.activeElement;
+    if (el && (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable)) return;
+    const rows = visibleRows();
+    if (!rows.length) return;
+    const i = rows.findIndex((p) => prKey(p) === selected);
+    const next = rows[i < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, i + (e.key === 'j' ? 1 : -1)))];
+    e.preventDefault();
+    if (prKey(next) !== selected) selectPr(next); // 一覧の端では何もしない
+  });
   render();
   loadConversations().then(render);
   // 開いたときに実行中（定期実行を含む）なら、ボタンを押せなくし、終わったら読み直す
