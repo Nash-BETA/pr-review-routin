@@ -15,6 +15,50 @@
       "type": "string",
       "description": "risk をそう判断した理由（1 文）"
     },
+    "diagram": {
+      "type": "object",
+      "description": "変更に関わるクラス・モジュールなどの関係図。図にする意味が無い変更なら nodes と edges を空配列にする",
+      "properties": {
+        "title": { "type": "string", "description": "何の関係を表す図か（1 行）。図が無ければ空文字" },
+        "nodes": {
+          "type": "array",
+          "maxItems": 12,
+          "description": "2〜12 個。この PR で追加・変更・削除したものと、それと直接つながる主要なもの",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "description": "図の中だけで使う短い英数字（edges から参照する）" },
+              "label": { "type": "string", "description": "コード上の名前" },
+              "kind": { "type": "string", "enum": ["class", "module", "function", "component", "table", "api", "job", "file", "other"] },
+              "change": { "type": "string", "enum": ["added", "modified", "removed", "unchanged"] },
+              "file": { "type": "string", "description": "定義のあるファイル（リポジトリのルートからの相対パス）。分からなければ空文字" },
+              "note": { "type": "string", "description": "何が変わったか（30 字程度）。unchanged なら空文字" }
+            },
+            "required": ["id", "label", "kind", "change", "file", "note"],
+            "additionalProperties": false
+          }
+        },
+        "edges": {
+          "type": "array",
+          "maxItems": 24,
+          "description": "ノードどうしの関係。from → to は、呼び出す側 → 呼ばれる側、子クラス → 親クラスの向き",
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": { "type": "string", "description": "nodes の id" },
+              "to": { "type": "string", "description": "nodes の id" },
+              "kind": { "type": "string", "enum": ["calls", "inherits", "includes", "has", "uses", "renders", "reads", "writes", "other"] },
+              "change": { "type": "string", "enum": ["added", "removed", "unchanged"] },
+              "label": { "type": "string", "description": "補足（メソッド名など、15 字程度）。無ければ空文字" }
+            },
+            "required": ["from", "to", "kind", "change", "label"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["title", "nodes", "edges"],
+      "additionalProperties": false
+    },
     "findings": {
       "type": "array",
       "items": {
@@ -63,6 +107,6 @@
       "description": "前回のレビューからの変化（1〜2 文）。前回が無ければ null"
     }
   },
-  "required": ["summary_points", "risk", "risk_reason", "findings", "my_comments_status", "check_points", "good_points", "changes_since_previous"],
+  "required": ["summary_points", "risk", "risk_reason", "diagram", "findings", "my_comments_status", "check_points", "good_points", "changes_since_previous"],
   "additionalProperties": false
 }
