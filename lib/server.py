@@ -110,7 +110,7 @@ def prepare_qa_workdir(rec: dict) -> Path:
             shutil.rmtree(work)
         work.mkdir(parents=True)
         try:
-            m.prepare_workdir(work, rec, login())
+            m.prepare_workdir(work, rec, login(), m.fetch_diff(rec["repo"], rec["number"], rec["base_sha"], rec["head_sha"]))
             (work / "pr" / "previous_review.json").unlink(missing_ok=True)  # 下で auto_review.json として置く
             ready.touch()
         except Exception:

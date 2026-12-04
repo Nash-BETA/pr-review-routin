@@ -18,6 +18,8 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import functools
+import hashlib
 import json
 import os
 import re
@@ -109,6 +111,10 @@ RULE_FILES = [config_path(p) for p in os.environ.get("PR_REVIEW_RULE_FILES", "")
 EXTRA_PROMPT_FILE = config_path(os.environ["PR_REVIEW_EXTRA_PROMPT"]) if os.environ.get("PR_REVIEW_EXTRA_PROMPT") else None
 # 自分が作成したオープン中の PR もレビューするか（既定はする。draft も含める）
 MY_PRS = os.environ.get("PR_REVIEW_MY_PRS", "1").strip().lower() not in ("0", "false", "no", "off")
+# 自分の PR は、head が変わらないまま何分たったらレビューするか（push を続けている間はレビューしない）。0 なら待たない
+MY_PRS_SETTLE_MINUTES = int(os.environ.get("PR_REVIEW_MY_PRS_SETTLE_MIN", "30"))
+# 15 分ごとの起動は少しずれることがあるため、待ち時間をこの分だけ短く見る（ずれで 1 回分遅れないように）
+SETTLE_GRACE = dt.timedelta(minutes=2)
 
 # PR ごとの記録が、どの立場で見つけたものか
 ROLE_REVIEWER = "reviewer"  # 自分か所属チームにレビュー依頼が来た PR
@@ -249,6 +255,20 @@ def rerequest_pending(rec: dict) -> bool:
     return role(rec) == ROLE_REVIEWER and bool(rec.get("rerequest_pending"))
 
 
+def settle_until(rec: dict) -> dt.datetime | None:
+    """自分の PR の今の head を、いつからレビューするか。待たなくてよければ None。
+
+    push を続けている間にレビューしても、次の push ですぐ古くなるため、head が変わらなくなってからレビューする。
+    head を初めて見た時刻（head_seen_at）から数える。これを持たない記録（この仕組みを入れる前の記録）は待たない。
+    """
+    if role(rec) != ROLE_AUTHOR or MY_PRS_SETTLE_MINUTES <= 0 or not rec.get("head_seen_at"):
+        return None
+    settle = dt.timedelta(minutes=MY_PRS_SETTLE_MINUTES)
+    # 待ち時間が短い設定（1〜2 分）でも待つよう、余裕は待ち時間の半分までにする
+    until = dt.datetime.fromisoformat(rec["head_seen_at"]) + settle - min(SETTLE_GRACE, settle / 2)
+    return until if now() < until else None
+
+
 def needs_review(rec: dict) -> bool:
     if not rec.get("active"):
         return False
@@ -261,7 +281,12 @@ def needs_review(rec: dict) -> bool:
     # 再依頼されたら、push が無くても自分の指摘への対応状況を出すためにレビューし直す
     if rerequest_pending(rec):
         return True
-    return not any(r["sha"] == sha for r in rec.get("reviews", []))
+    if any(r["sha"] == sha for r in rec.get("reviews", [])):
+        return False
+    # 自分の PR は、push が落ち着くまで待つ（ページのボタンなら --again で待たずにレビューする）。
+    # ただし同じ head をレビューした自分の PR がほかにあれば、利用枠を使わずに済む見込みがあるので対象にする
+    # （run_once が、使い回しだけを試す。使い回せなければ、落ち着くまで待ち続ける）
+    return settle_until(rec) is None or reusable_candidate(rec)
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +329,9 @@ def new_record(repo: str, number: int, rec_role: str) -> dict:
 
 def apply_pr(rec: dict, pr: dict) -> None:
     """GitHub から取った PR の情報を記録に入れ、有効にする。"""
+    if rec.get("head_sha") != pr["head"]["sha"]:
+        # 今の head を初めて見た時刻。自分の PR は、ここから決まった時間たってからレビューする（settle_until）
+        rec["head_seen_at"] = now_iso()
     rec.update({
         "url": pr["html_url"],
         "title": pr["title"],
@@ -610,7 +638,17 @@ def extract_tarball(repo: str, sha: str, dest: Path) -> None:
     archive.unlink()
 
 
-def prepare_workdir(work: Path, rec: dict, login: str, *, rerun: bool = False) -> int:
+def previous_review(rec: dict, *, rerun: bool = False) -> dict | None:
+    """この PR の前回のレビュー（Claude に「前回」として渡すもの）。無ければ None。rerun は review_one と同じ。"""
+    previous = rec.get("reviews", [])
+    if rerun:
+        # 同じ push をレビューし直すときは、その push の前回の結果を渡さない（引きずられず、新しい目で見てもらうため）。
+        # 前の push のレビューがあれば、それを「前回」として渡す
+        previous = [r for r in previous if r["sha"] != rec["head_sha"]]
+    return previous[-1] if previous else None
+
+
+def prepare_workdir(work: Path, rec: dict, login: str, diff: str, *, rerun: bool = False) -> int:
     """レビュー用の作業ディレクトリを作る。差分の行数を返す。rerun は review_one と同じ。"""
     repo, number = rec["repo"], rec["number"]
     base_sha, head_sha = rec["base_sha"], rec["head_sha"]
@@ -644,16 +682,11 @@ def prepare_workdir(work: Path, rec: dict, login: str, *, rerun: bool = False) -
     write_json(pr_dir / "commits.json", compare["commits"])
     write_json(pr_dir / "files.json", compare["files"])
 
-    diff = fetch_diff(repo, number, base_sha, head_sha)
     write_atomic(pr_dir / "diff.patch", diff)
 
-    previous = rec.get("reviews", [])
-    if rerun:
-        # 同じ push をレビューし直すときは、その push の前回の結果を渡さない（引きずられず、新しい目で見てもらうため）。
-        # 前の push のレビューがあれば、それを「前回」として渡す
-        previous = [r for r in previous if r["sha"] != head_sha]
+    previous = previous_review(rec, rerun=rerun)
     if previous:
-        write_json(pr_dir / "previous_review.json", {"sha": previous[-1]["sha"], "result": previous[-1]["result"]})
+        write_json(pr_dir / "previous_review.json", {"sha": previous["sha"], "result": previous["result"]})
 
     # 自分の指摘への対応状況は、ほかの人の PR（依頼された PR・個別に頼んだ PR）だけで出す
     # （自分の PR に自分が書くのは、レビュアーへの返信のため）
@@ -794,19 +827,95 @@ def run_claude(work: Path, prompt: str) -> tuple[dict, dict]:
     return result, stats
 
 
-def review_one(path: Path, rec: dict, login: str, *, rerun: bool = False) -> bool:
-    """1 件をレビューする。rerun は、レビュー済みの push をページのボタンでレビューし直すとき。"""
+@functools.cache
+def review_inputs_hash() -> str:
+    """レビューの結果を左右する入力（指示・スキーマ・観点・追加の指示・モデル）のハッシュ。
+
+    使い回すのは、これが同じレビューだけにする。指示やスキーマを変えた後に、古い形の結果を使い回さないように。
+    """
+    h = hashlib.sha256()
+    for path in [PROMPT_FILE, SCHEMA_FILE, *RULE_FILES, *([EXTRA_PROMPT_FILE] if EXTRA_PROMPT_FILE else [])]:
+        h.update(f"{path}\0".encode())
+        h.update(path.read_bytes() if path.exists() else b"")
+    h.update(json.dumps([ROLE_PROMPTS, MODEL, EFFORT], ensure_ascii=False, sort_keys=True).encode())
+    return h.hexdigest()
+
+
+def same_head_reviews(rec: dict):
+    """同じリポジトリのほかの自分の PR で、同じ head を、今と同じ指示でレビューしたもの。(その PR, レビュー) を順に返す。
+
+    master 向けと deploy/staging 向けのように、同じブランチから base 違いの PR を作ると同じ差分を 2 回レビューするため。
+    使い回すのは自分の PR どうしだけ。依頼された PR・個別に頼んだ PR は指示が違い、自分の指摘への対応状況も PR ごとに違う。
+    PR 本文やベースブランチの違いは見ないので、本文に関する指摘（確認ポイントなど）は元の PR のものが写る。
+    """
+    if role(rec) != ROLE_AUTHOR:
+        return
+    for _, other in all_records():
+        if other["repo"] != rec["repo"] or other["number"] == rec["number"] or role(other) != ROLE_AUTHOR:
+            continue
+        for review in other.get("reviews", []):
+            if (review["sha"] == rec["head_sha"] and review.get("diff_sha256")
+                    and review.get("inputs_sha256") == review_inputs_hash()):
+                yield other, review
+
+
+def reusable_candidate(rec: dict) -> bool:
+    """使い回せる見込みがあるか（同じ head のレビューがあるか）。差分まで同じかは review_one が確かめる。"""
+    return any(True for _ in same_head_reviews(rec))
+
+
+def find_reusable_review(rec: dict, diff_hash: str) -> tuple[str, dict] | None:
+    """同じ差分をレビューした、ほかの自分の PR のレビューを探し、(その PR, レビュー) を返す。無ければ None。
+
+    head の SHA だけでなく差分そのものが同じことを確かめる（base 側の分岐点が違えば差分も違う）。
+    """
+    found: tuple[str, dict] | None = None
+    for other, review in same_head_reviews(rec):
+        if review["diff_sha256"] != diff_hash:
+            continue
+        if found is None or review["reviewed_at"] > found[1]["reviewed_at"]:
+            # 使い回した結果をさらに使い回すときは、実際にレビューした PR を出す
+            found = (review.get("reused_from") or f"{other['repo']}#{other['number']}", review)
+    return found
+
+
+def review_one(path: Path, rec: dict, login: str, *, rerun: bool = False, reuse_only: bool = False) -> str:
+    """1 件をレビューし、"reviewed"（claude でレビューした）・"reused"（ほかの PR の結果を使い回した）・
+    "skipped"（reuse_only で、使い回せなかった）・"failed" のどれかを返す。
+    rerun は、レビュー済みの push をページのボタンでレビューし直すとき。
+    reuse_only は、使い回しだけを試すとき（claude は動かさない）。
+
+    同じ差分をレビューした自分の PR がほかにあれば、claude は動かさずにその結果を使い回す（rerun のときは使い回さない）。
+    """
     repo, number, sha = rec["repo"], rec["number"], rec["head_sha"]
     work = WORK_DIR / f"{repo}__{number}__{sha[:12]}"
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True)
-    log(f"レビュー開始: {repo}#{number} ({sha[:7]}) {rec['title']}")
+    previous = previous_review(rec, rerun=rerun)
+    previous_sha = previous["sha"] if previous else None
 
     try:
-        diff_lines = prepare_workdir(work, rec, login, rerun=rerun)
-        mode = "summary" if diff_lines > LARGE_DIFF_LINES else "full"
-        result, stats = run_claude(work, build_prompt(mode, diff_lines, login, role(rec)))
+        diff = fetch_diff(repo, number, rec["base_sha"], sha)
+        diff_hash = hashlib.sha256(diff.encode("utf-8")).hexdigest()
+        source = None if rerun else find_reusable_review(rec, diff_hash)
+        if not source and reuse_only:
+            return "skipped"
+        if source:
+            reused_from, src = source
+            log(f"同じ差分のレビュー結果を使い回します: {repo}#{number} ({sha[:7]}) ← {reused_from}")
+            result = src["result"]
+            if src.get("previous_sha") != previous_sha:
+                # 「前回のレビューからの変化」は、元の PR の前回と比べて書いたもの。こちらの前回と違えば当てはまらないので消す
+                result = {**result, "changes_since_previous": None}
+            body = {"mode": src["mode"], "diff_lines": src["diff_lines"], "result": result,
+                    "reused_from": reused_from, "source_reviewed_at": src.get("source_reviewed_at") or src["reviewed_at"]}
+        else:
+            log(f"レビュー開始: {repo}#{number} ({sha[:7]}) {rec['title']}")
+            if work.exists():
+                shutil.rmtree(work)
+            work.mkdir(parents=True)
+            diff_lines = prepare_workdir(work, rec, login, diff, rerun=rerun)
+            mode = "summary" if diff_lines > LARGE_DIFF_LINES else "full"
+            result, stats = run_claude(work, build_prompt(mode, diff_lines, login, role(rec)))
+            body = {"mode": mode, "diff_lines": diff_lines, "stats": stats, "result": result}
     except Exception as e:  # noqa: BLE001 — 1 件の失敗で、残りの PR のレビューを止めない
         if not isinstance(e, (StepError, OSError, tarfile.TarError, subprocess.SubprocessError, json.JSONDecodeError)):
             # 想定外の例外は、起きた場所が分からないと直せないので traceback ごと残す
@@ -816,18 +925,13 @@ def review_one(path: Path, rec: dict, login: str, *, rerun: bool = False) -> boo
         rec["last_error"] = {"sha": sha, "at": now_iso(), "message": str(e)[:1000], "attempts": attempts[sha]}
         write_json(path, rec)
         log(f"レビュー失敗: {repo}#{number} ({attempts[sha]}/{MAX_ATTEMPTS} 回目): {e}")
-        return False
+        return "failed"
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    review = {
-        "sha": sha,
-        "reviewed_at": now_iso(),
-        "mode": mode,
-        "diff_lines": diff_lines,
-        "stats": stats,
-        "result": result,
-    }
+    # previous_sha は、Claude に「前回」として渡したレビューの SHA。使い回すときに、前回が同じかを見るために残す
+    review = {"sha": sha, "reviewed_at": now_iso(), **body, "diff_sha256": diff_hash, "previous_sha": previous_sha,
+              "inputs_sha256": review_inputs_hash()}
     reviews = rec.get("reviews", [])
     if rerun:
         # ページは、これを見て「確認済み」を外す（同じ push なので SHA では見分けられない）
@@ -841,8 +945,9 @@ def review_one(path: Path, rec: dict, login: str, *, rerun: bool = False) -> boo
     rec["rerequest_pending"] = False
     rec["attempts"] = {}
     write_json(path, rec)
-    log(f"レビュー完了: {repo}#{number} 指摘 {len(result.get('findings', []))} 件 / {stats['num_turns']} ターン")
-    return True
+    how = f"{body['reused_from']} の結果を使い回し" if body.get("reused_from") else f"{body['stats']['num_turns']} ターン"
+    log(f"レビュー完了: {repo}#{number} 指摘 {len(body['result'].get('findings', []))} 件 / {how}")
+    return "reused" if body.get("reused_from") else "reviewed"
 
 
 # ---------------------------------------------------------------------------
@@ -869,6 +974,9 @@ def pr_status(rec: dict) -> str:
         return "reviewed"
     if outdated:
         return "outdated"
+    # 以前レビューした SHA に戻ったとき（A → B → A）は、needs_review がレビューしないので、落ち着き待ちとは出さない
+    if settle_until(rec) and not any(r["sha"] == sha for r in reviews):
+        return "settling"
     return "pending_update" if reviews else "pending"
 
 
@@ -904,6 +1012,7 @@ def render(login: str = "", teams: list[str] | None = None) -> None:
             "rerequest_count": rec.get("rerequest_count", 0),
             "inactive_since": rec.get("inactive_since"),
             "status": pr_status(rec),
+            "settle_until": until.isoformat(timespec="seconds") if (until := settle_until(rec)) else None,
             "last_error": rec.get("last_error"),
             "latest": reviews[-1] if reviews else None,
             "older": list(reversed(reviews[:-1])),
@@ -1026,7 +1135,7 @@ def run_once(args: argparse.Namespace, started: str) -> int:
     """1 回分の取得 → レビュー → 生成。ロックを取ったあとに main から呼ぶ。"""
     write_progress(started, args.only, phase="sync")
     login, teams = "", []
-    reviewed = failed = 0
+    reviewed = failed = reused = 0
     try:
         login = my_login()
         teams = my_teams()
@@ -1042,13 +1151,15 @@ def run_once(args: argparse.Namespace, started: str) -> int:
                        if f"{r['repo']}#{r['number']}" == args.only
                        and (needs_review(r) or (args.again and r.get("active")))]
             if not pending:
-                log(f"{args.only} はレビューの対象ではありません（依頼が外れた・クローズした・レビュー済みなど）")
+                log(f"{args.only} はレビューの対象ではありません（依頼が外れた・クローズした・レビュー済み・push の落ち着き待ちなど）")
         else:
             pending = [(p, r) for p, r in all_records() if needs_review(r)]
         # 依頼された PR を先にレビューする（相手を待たせているため）。自分の PR と個別に頼んだ PR はその後
         pending.sort(key=lambda pr: (role(pr[1]) != ROLE_REVIEWER, pr[1].get("first_seen_at", ""), pr[1]["number"]))
+        # 自分の PR で、push が落ち着くのを待っているもの（pending には入らない）
+        settling = sum(pr_status(r) == "settling" for _, r in all_records())
         log(f"依頼中 {requested} 件 / {f'自分の PR {mine} 件' if MY_PRS else '自分の PR は対象外'} / 個別 {manual} 件"
-            f" / レビュー待ち {len(pending)} 件")
+            f" / レビュー待ち {len(pending)} 件" + (f"（ほかに push の落ち着き待ち {settling} 件）" if settling else ""))
 
         if args.dry_run:
             for _, rec in pending:
@@ -1057,10 +1168,17 @@ def run_once(args: argparse.Namespace, started: str) -> int:
             render(login, teams)
             return 0
 
-        targets = pending[: max(args.limit, 0)]
-        for i, (path, rec) in enumerate(targets, 1):
+        limit = max(args.limit, 0)
+        claude_runs = done = 0
+        for path, rec in pending:
+            # 1 回で claude を動かすのは limit 件まで。使い回しは数えないので、上限に達した後も使い回せるものは続ける。
+            # 落ち着き待ちの自分の PR は、使い回しだけを試す（使い回せなければ、落ち着くまで待つ。ボタンなら待たない）
+            reuse_only = claude_runs >= limit or (not args.again and settle_until(rec) is not None)
+            if reuse_only and not reusable_candidate(rec):
+                continue
+            done += 1
             write_progress(started, args.only, phase="review", current=f"{rec['repo']}#{rec['number']}",
-                           title=rec.get("title", ""), index=i, total=len(targets))
+                           title=rec.get("title", ""), index=done, total=max(done, min(len(pending), limit + reused)))
             rerun = False
             if args.again:
                 # 失敗の上限に達していても、回数を数え直してレビューする
@@ -1069,24 +1187,31 @@ def run_once(args: argparse.Namespace, started: str) -> int:
                 # 定期実行では飛ばす、レビュー済みの push をやり直すときだけ「レビューし直し」にする
                 # （個別に頼んだ PR の新しい push も定期実行では飛ばすが、push が違うのでレビューし直しではない）
                 rerun = not needs_review(rec) and any(r["sha"] == rec["head_sha"] for r in rec.get("reviews", []))
-            if review_one(path, rec, login, rerun=rerun):
-                reviewed += 1
-            else:
+            outcome = review_one(path, rec, login, rerun=rerun, reuse_only=reuse_only)
+            if outcome == "skipped":
+                continue
+            if outcome == "failed":
                 failed += 1
+            else:
+                reviewed += 1
+            if outcome == "reused":
+                reused += 1
+            else:
+                claude_runs += 1
             render(login, teams)  # 1 件ごとにページを更新する
     except StepError as e:
         write_json(LAST_RUN_FILE, {"started_at": started, "finished_at": now_iso(), "ok": False,
-                                   "message": str(e)[:1000], "reviewed": reviewed, "failed": failed})
+                                   "message": str(e)[:1000], "reviewed": reviewed, "reused": reused, "failed": failed})
         render(login, teams)
         log(f"実行失敗: {e}")
         return 1
 
     write_json(LAST_RUN_FILE, {"started_at": started, "finished_at": now_iso(), "ok": True,
-                               "message": "", "reviewed": reviewed, "failed": failed})
+                               "message": "", "reviewed": reviewed, "reused": reused, "failed": failed})
     render(login, teams)
-    log(f"実行完了: レビュー {reviewed} 件 / 失敗 {failed} 件")
+    log(f"実行完了: レビュー {reviewed} 件{f'（うち使い回し {reused} 件）' if reused else ''} / 失敗 {failed} 件")
     # ボタンで指定した PR が、取得し直した結果レビューの対象から外れていた（依頼が外れた・クローズした）
-    return EXIT_NOT_TARGET if args.again and not targets else 0
+    return EXIT_NOT_TARGET if args.again and not pending else 0
 
 
 if __name__ == "__main__":
