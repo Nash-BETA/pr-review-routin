@@ -38,6 +38,7 @@ class Base(unittest.TestCase):
             mock.patch.object(m, "WORK_DIR", tmp / "work"),
             mock.patch.object(m, "RUN_STATUS_FILE", tmp / "run_status.json"),
             mock.patch.object(m, "LAST_RUN_FILE", tmp / "last_run.json"),
+            mock.patch.object(m, "SETTINGS_FILE", tmp / "settings.json"),
             mock.patch.object(m, "MY_PRS_SETTLE_MINUTES", 30),
             mock.patch.object(m, "log", lambda message: None),
         ]
@@ -177,7 +178,9 @@ class ReuseTest(Base):
         self.assertEqual(m.load_record(p1)["attempts"], {SHA_A: 1})
 
 
-class RunOnceTest(Base):
+class RunHelpers(Base):
+    """定期実行（run_once）を、GitHub に触れずに動かすための補助。"""
+
     def run_once(self, limit: int = 5) -> None:
         with mock.patch.object(m, "my_login", lambda: "me"), mock.patch.object(m, "my_teams", lambda: []), \
                 mock.patch.object(m, "sync", lambda login, teams: (0, 0, 0)), \
@@ -188,6 +191,7 @@ class RunOnceTest(Base):
     def reviewed_numbers(self) -> list[int]:
         return sorted(r["number"] for _, r in m.all_records() if r["reviews"])
 
+class RunOnceTest(RunHelpers):
     def test_reuse_is_not_counted_against_the_limit(self):
         for number in range(1, 9):  # 1〜3 は同じ差分（2 と 3 は 1 を使い回す）
             self.diffs[number] = "same\n" if number <= 3 else f"diff {number}\n"
@@ -217,6 +221,71 @@ class RunOnceTest(Base):
         self.assertEqual(self.claude_calls, 1)
         self.assertEqual(self.reviewed_numbers(), [1, 2])
         self.assertEqual(m.pr_status(m.load_record(m.record_path("app", 3))), "settling")
+
+
+class AutoReviewSwitchTest(RunHelpers):
+    def test_default_is_on_and_broken_file_is_ignored(self):
+        self.assertEqual(m.load_settings(), {"auto_review": {"reviewer": True, "author": True}})
+        m.SETTINGS_FILE.write_text("{broken", encoding="utf-8")
+        self.assertTrue(m.load_settings()["auto_review"]["author"])
+
+    def test_malformed_or_undecodable_settings_fall_back_to_default(self):
+        for content in (b'{"auto_review": []}', b'{"auto_review": "x"}', b'[1]', b'\xff\xfe'):
+            m.SETTINGS_FILE.write_bytes(content)
+            self.assertEqual(m.load_settings(), {"auto_review": {"reviewer": True, "author": True}}, content)
+
+    def test_reuse_still_happens_when_switch_is_off(self):
+        self.diffs[1] = self.diffs[2] = "same\n"
+        self.diffs[3] = "diff 3\n"
+        self.make(1)
+        self.run_once()                       # ON のうちに 1 をレビューしておく
+        m.save_auto_review(m.ROLE_AUTHOR, False)
+        self.make(2)                          # 1 と同じ差分（使い回せる）
+        self.make(3)                          # 使い回せない
+        self.run_once()
+        self.assertEqual(self.claude_calls, 1)
+        self.assertEqual(self.reviewed_numbers(), [1, 2])
+
+    def test_manual_first_review_is_not_affected(self):
+        m.save_auto_review(m.ROLE_AUTHOR, False)
+        m.save_auto_review(m.ROLE_REVIEWER, False)
+        self.make(1, role=m.ROLE_MANUAL)
+        self.run_once()
+        self.assertEqual(self.reviewed_numbers(), [1])
+
+    def test_switches_are_separate_for_requested_and_own_prs(self):
+        m.save_auto_review(m.ROLE_AUTHOR, False)
+        settings = m.load_settings()
+        self.assertEqual(settings["auto_review"], {"reviewer": True, "author": False})
+        _, own = self.make(1)
+        _, requested = self.make(2, role=m.ROLE_REVIEWER)
+        _, manual = self.make(3, role=m.ROLE_MANUAL)
+        self.assertFalse(m.auto_review_enabled(own, settings))
+        self.assertTrue(m.auto_review_enabled(requested, settings))
+        self.assertTrue(m.auto_review_enabled(manual, settings))
+        with self.assertRaises(ValueError):
+            m.save_auto_review(m.ROLE_MANUAL, False)
+
+    def test_scheduled_run_skips_prs_whose_switch_is_off(self):
+        self.diffs[1], self.diffs[2] = "diff 1\n", "diff 2\n"
+        self.make(1)                          # 自分の PR（OFF）
+        self.make(2, role=m.ROLE_REVIEWER)    # レビュー依頼（ON）
+        m.save_auto_review(m.ROLE_AUTHOR, False)
+        self.run_once()
+        self.assertEqual(self.reviewed_numbers(), [2])
+        m.save_auto_review(m.ROLE_AUTHOR, True)
+        self.run_once()
+        self.assertEqual(self.reviewed_numbers(), [1, 2])
+
+    def test_button_reviews_even_when_switch_is_off(self):
+        self.make(1)
+        m.save_auto_review(m.ROLE_AUTHOR, False)
+        with mock.patch.object(m, "my_login", lambda: "me"), mock.patch.object(m, "my_teams", lambda: []), \
+                mock.patch.object(m, "sync", lambda login, teams: (0, 0, 0)), \
+                mock.patch.object(m, "cleanup_qa_workdirs", lambda: None), mock.patch.object(m, "render", lambda *a, **k: None):
+            args = argparse.Namespace(only="app#1", again=True, add_target=None, dry_run=False, limit=5)
+            m.run_once(args, m.now_iso())
+        self.assertEqual(self.reviewed_numbers(), [1])
 
 
 if __name__ == "__main__":

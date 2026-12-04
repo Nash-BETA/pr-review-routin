@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import traceback
 from pathlib import Path
 
@@ -80,6 +81,8 @@ LOCK_FILE = DATA_DIR / ".lock"
 # 実行中の進み具合（どの PR をレビューしているか）。server.py が読んでページに出す。実行が終わったら消す
 RUN_STATUS_FILE = DATA_DIR / "run_status.json"
 QA_DATA_DIR = DATA_DIR / "qa"  # ページからの質問の会話（server.py が書く）
+# ページで切り替える設定（自動レビューの ON/OFF）。server.py が書き、定期実行が読む
+SETTINGS_FILE = DATA_DIR / "settings.json"
 OUT_HTML = ROOT / "out" / "index.html"
 # claude が中を読む作業ディレクトリ。macOS のプライバシー保護（TCC）の対象外の場所に置く。
 # リポジトリを ~/Desktop などに置いても、claude に ~/Desktop を読む許可を与えずに済むようにするため
@@ -172,10 +175,19 @@ def log(message: str) -> None:
 
 
 def write_atomic(path: Path, text: str) -> None:
+    """一時ファイルに書いてから置き換える。一時ファイル名は毎回変える（同じファイルへ同時に書いても取り合わないように）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp, 0o666 & ~umask)  # mkstemp は 0600 で作るので、これまでどおり umask に従わせる
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def write_json(path: Path, obj: object) -> None:
@@ -248,6 +260,46 @@ def parse_pr_ref(text: str) -> tuple[str, int]:
             break
         return repo, number
     raise ValueError(f"PR の URL（https://github.com/{ORG}/<リポジトリ>/pull/<番号>）を入力してください")
+
+
+# 自動レビューを ON/OFF できる立場。個別に頼んだ PR は、もともと新しい push を自動ではレビューしない
+AUTO_REVIEW_ROLES = (ROLE_REVIEWER, ROLE_AUTHOR)
+
+
+def load_settings() -> dict:
+    """ページで切り替える設定を読む。無い・壊れているときは既定（どちらも自動でレビューする）。"""
+    settings = {"auto_review": {r: True for r in AUTO_REVIEW_ROLES}}
+    if not SETTINGS_FILE.exists():
+        return settings
+    try:
+        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:  # JSONDecodeError と UnicodeDecodeError も含む
+        log(f"設定ファイルを読めないため、既定（自動レビューはどちらも ON）で動きます: {SETTINGS_FILE}: {e}")
+        return settings
+    auto = saved.get("auto_review") if isinstance(saved, dict) else None
+    if not isinstance(auto, dict):
+        log(f"設定ファイルの形が違うため、既定（自動レビューはどちらも ON）で動きます: {SETTINGS_FILE}")
+        return settings
+    for r in AUTO_REVIEW_ROLES:
+        if isinstance(auto.get(r), bool):
+            settings["auto_review"][r] = auto[r]
+    return settings
+
+
+def save_auto_review(rec_role: str, enabled: bool) -> dict:
+    """自動レビューの ON/OFF を保存し、保存後の設定を返す。"""
+    if rec_role not in AUTO_REVIEW_ROLES:
+        raise ValueError(f"自動レビューを切り替えられない立場です: {rec_role}")
+    settings = load_settings()
+    settings["auto_review"][rec_role] = enabled
+    write_json(SETTINGS_FILE, settings)
+    return settings
+
+
+def auto_review_enabled(rec: dict, settings: dict | None = None) -> bool:
+    """この PR を、定期実行（と全体の「今すぐ実行」）で自動レビューするか。PR ごとのボタンは、これに関係なくレビューする。"""
+    r = role(rec)
+    return r not in AUTO_REVIEW_ROLES or (settings or load_settings())["auto_review"][r]
 
 
 def rerequest_pending(rec: dict) -> bool:
@@ -1025,6 +1077,7 @@ def render(login: str = "", teams: list[str] | None = None) -> None:
         "login": login,
         "teams": teams or [],
         "my_prs": MY_PRS,
+        "settings": load_settings(),
         "max_attempts": MAX_ATTEMPTS,
         "last_run": last_run,
         "prs": prs,
@@ -1136,6 +1189,8 @@ def run_once(args: argparse.Namespace, started: str) -> int:
     write_progress(started, args.only, phase="sync")
     login, teams = "", []
     reviewed = failed = reused = 0
+    # 設定は、実行の始めに 1 回だけ読む（実行の途中でスイッチを切り替えても、その回には効かない）
+    settings = load_settings()
     try:
         login = my_login()
         teams = my_teams()
@@ -1153,7 +1208,12 @@ def run_once(args: argparse.Namespace, started: str) -> int:
             if not pending:
                 log(f"{args.only} はレビューの対象ではありません（依頼が外れた・クローズした・レビュー済み・push の落ち着き待ちなど）")
         else:
+            # 自動レビューを OFF にした立場の PR は、定期実行では claude でレビューしない（一覧の取り直しは続ける）。
+            # 使い回しは利用枠を使わないので続ける（下のループで、使い回しだけを試す）
             pending = [(p, r) for p, r in all_records() if needs_review(r)]
+            paused = sum(not auto_review_enabled(r, settings) for _, r in pending)
+            if paused:
+                log(f"自動レビューを止めている PR が {paused} 件あります（使い回しだけ試します。ページのボタンでレビューできます）")
         # 依頼された PR を先にレビューする（相手を待たせているため）。自分の PR と個別に頼んだ PR はその後
         pending.sort(key=lambda pr: (role(pr[1]) != ROLE_REVIEWER, pr[1].get("first_seen_at", ""), pr[1]["number"]))
         # 自分の PR で、push が落ち着くのを待っているもの（pending には入らない）
@@ -1173,7 +1233,9 @@ def run_once(args: argparse.Namespace, started: str) -> int:
         for path, rec in pending:
             # 1 回で claude を動かすのは limit 件まで。使い回しは数えないので、上限に達した後も使い回せるものは続ける。
             # 落ち着き待ちの自分の PR は、使い回しだけを試す（使い回せなければ、落ち着くまで待つ。ボタンなら待たない）
-            reuse_only = claude_runs >= limit or (not args.again and settle_until(rec) is not None)
+            # 自動レビューを OFF にした立場の PR も、使い回しだけを試す（PR を指定したボタンからの実行なら、普通にレビューする）
+            reuse_only = (claude_runs >= limit or (not args.again and settle_until(rec) is not None)
+                          or (not args.only and not auto_review_enabled(rec, settings)))
             if reuse_only and not reusable_candidate(rec):
                 continue
             done += 1
