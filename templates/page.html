@@ -96,6 +96,18 @@
   .tab[aria-selected="true"] { background: var(--card); color: var(--fg); box-shadow: 0 1px 2px rgba(0, 0, 0, .08); }
   .tcount { font-size: 10px; line-height: 1.6; padding: 0 6px; border-radius: 999px; background: var(--border); color: var(--muted); }
   .tcount.unread { background: var(--accent); color: var(--card); }
+  .tcount.paused { background: var(--warn-bg); color: var(--imo); }
+  /* 自動レビューの ON/OFF のスイッチ */
+  .autobox { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+  .switch { position: relative; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .switch .track { position: relative; flex-shrink: 0; width: 30px; height: 17px; border-radius: 999px; background: var(--border); transition: background .15s; }
+  .switch .track::after { content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--card); box-shadow: 0 1px 2px rgba(0, 0, 0, .2); transition: left .15s; }
+  .switch input:checked + .track { background: var(--ok); }
+  .switch input:checked + .track::after { left: 15px; }
+  .switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .switch input:disabled + .track { opacity: .5; }
+  .switch input:disabled ~ * { cursor: default; }
   .counters { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
   .counter b { color: var(--fg); margin-right: 3px; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; }
@@ -120,6 +132,7 @@
   .dot.waiting { background: var(--imo); }
   .dot.failed { background: var(--must); }
   .dot.done { background: var(--ok); opacity: .5; }
+  .dot.paused { background: var(--muted); }
   .dot.closed { background: transparent; border: 1px solid var(--muted); }
   .dot.running { background: var(--q); animation: pulse 1s infinite alternate; }
 
@@ -158,6 +171,19 @@
   .dg-chip.dg-n-removed { background: var(--must-bg); color: var(--must); border-color: var(--must); }
   .dg-notes { list-style: none; margin: 8px 0 0; padding: 0; }
   .dg-notes li { margin: 3px 0; }
+  /* 家系図: 継承は白抜きの三角、include などは点線と開いた矢印。ライブラリのクラスは点線の枠 */
+  .dg-edge.dg-mixin { stroke-dasharray: 5 4; }
+  .dg-arrow-triangle, .dg-arrow-triangle.dg-e-added, .dg-arrow-triangle.dg-e-removed { fill: var(--card); stroke-width: 1.2; }
+  .dg-arrow-open, .dg-arrow-open.dg-e-added, .dg-arrow-open.dg-e-removed { fill: none; stroke-width: 1.4; }
+  .dg-arrow-triangle, .dg-arrow-open { stroke: var(--muted); }
+  .dg-arrow-triangle.dg-e-added, .dg-arrow-open.dg-e-added { stroke: var(--ok); }
+  .dg-arrow-triangle.dg-e-removed, .dg-arrow-open.dg-e-removed { stroke: var(--must); }
+  .dg-ext rect { stroke-dasharray: 3 3; }
+  .dg-ext.dg-n-unchanged rect { fill: var(--bg); stroke: var(--muted); }
+  .dg-ext .dg-label { fill: var(--muted); font-weight: 400; }
+  .dg-line.dg-e-unchanged { border-top-color: var(--muted); }
+  .dg-line.dg-mixin { border-top-style: dashed; }
+  .dg-box-ext { display: inline-block; width: 16px; height: 10px; border: 1px dashed var(--muted); border-radius: 2px; }
 
 
   .card-head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; }
@@ -167,6 +193,7 @@
   .badge.via { background: var(--code-bg); }
   .st-reviewed { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
   .st-pending, .st-pending_update, .st-pending_rerequest, .st-retrying, .st-settling { background: var(--warn-bg); border-color: transparent; }
+  .st-auto_off { background: var(--code-bg); border-color: transparent; }
   .badge.rereq { background: var(--q-bg); color: var(--q); border-color: transparent; }
   .ms { display: inline-block; font-size: 11px; font-weight: 700; line-height: 1.6; padding: 0 6px; border-radius: 4px; white-space: nowrap; }
   .ms-not_fixed { background: var(--must-bg); color: var(--must); }
@@ -270,6 +297,8 @@
       <!-- 今すぐ実行。server.py 経由で開いたときだけ表示する -->
       <div class="runbox" id="runbox" hidden></div>
       <div class="tabs" id="tabs" role="tablist"></div>
+      <!-- 選んでいるタブ（レビュー依頼・自分の PR）の自動レビューの ON/OFF -->
+      <div class="autobox" id="autobox" hidden></div>
       <div class="counters" id="counters"></div>
       <div class="toolbar">
         <label>リポジトリ <select id="f-repo"></select></label>
@@ -298,6 +327,18 @@
 (() => {
   'use strict';
   const data = JSON.parse(document.getElementById('data').textContent) || { prs: [], teams: [] };
+  // 自動レビューの ON/OFF（レビュー依頼と自分の PR で別々）。
+  // OFF の側で、定期実行ならレビューするはずだった PR は「自動レビュー停止中」と出す（pr.baseStatus が本来の状態）
+  let settings = data.settings || { auto_review: { reviewer: true, author: true } };
+  const AUTO_WAITING = ['pending', 'pending_update', 'pending_rerequest', 'retrying', 'settling'];
+  const autoOn = (role) => !(settings.auto_review && settings.auto_review[role] === false);
+  for (const pr of data.prs) pr.baseStatus = pr.status;
+  function applyAutoReview() {
+    for (const pr of data.prs) {
+      pr.status = !autoOn(pr.role || 'reviewer') && AUTO_WAITING.includes(pr.baseStatus) ? 'auto_off' : pr.baseStatus;
+    }
+  }
+  applyAutoReview();
   const loadedAt = Date.now();
 
   // ---- 保存（ブラウザごと。消えても困らない情報だけ置く） ----
@@ -358,6 +399,7 @@
     failed: '失敗（再試行の上限）',
     outdated: '新しい push あり（ボタンでレビュー）',
     settling: 'push の落ち着き待ち',
+    auto_off: '自動レビュー停止中（ボタンでレビュー）',
     inactive: '依頼が外れた',
   };
   // 自分の PR・個別に頼んだ PR の inactive は「依頼が外れた」ではなく、クローズ（マージ）されたもの
@@ -589,7 +631,7 @@
   }, urlInput, h('button', { class: 'btn', type: 'submit', 'data-run-btn': '', title: 'レビュー依頼が来ていない PR も、今すぐレビューして「個別レビュー」のタブに出します' }, '個別にレビュー'));
   const runAllBtn = h('button', {
     class: 'btn', type: 'button',
-    title: 'レビュー依頼・自分の PR・個別に頼んだ PR を今すぐ取り直し、レビュー待ちの PR をレビューします（曜日と時間帯の設定に関係なく動きます）',
+    title: 'レビュー依頼・自分の PR・個別に頼んだ PR を今すぐ取り直し、レビュー待ちの PR をレビューします（曜日と時間帯の設定に関係なく動きます。自動レビューを OFF にしたタブの PR は、使い回せるものだけ）',
     onclick: () => startRun(null),
   }, '今すぐ実行');
   const runStatus = h('span', { class: 'run-status' });
@@ -601,6 +643,7 @@
     failed: '失敗の回数を数え直して、この PR を今すぐレビューします',
     outdated: '新しい push を今すぐレビューします（個別レビューの PR は、push のたびに自動ではレビューしません）',
     settling: 'push が落ち着くのを待たずに、この PR を今すぐレビューします',
+    auto_off: '自動レビューを止めていても、この PR だけを今すぐレビューします',
   };
   const hhmm = (iso) => {
     const d = new Date(iso);
@@ -833,8 +876,48 @@
       t.label,
       h('span', { class: 'tcount', title: `${t.activeLabel} ${active.length} 件`, text: String(active.length) }),
       // サイドメニューの幅に収まるよう、未確認は数字だけにする（色と title で見分ける）
-      unread ? h('span', { class: 'tcount unread', title: `未確認 ${unread} 件`, text: String(unread) }) : null);
+      unread ? h('span', { class: 'tcount unread', title: `未確認 ${unread} 件`, text: String(unread) }) : null,
+      t.id !== 'manual' && !autoOn(t.id) ? h('span', { class: 'tcount paused', title: '自動レビューを止めています', text: '停止' }) : null);
     }));
+    renderAutoSwitch();
+  }
+
+  // 選んでいるタブの自動レビューの ON/OFF。個別レビューのタブは、もともと新しい push を自動でレビューしないので出さない
+  function renderAutoSwitch() {
+    const box = document.getElementById('autobox');
+    box.hidden = tab === 'manual';
+    if (box.hidden) return;
+    const on = autoOn(tab);
+    const input = h('input', { type: 'checkbox', role: 'switch', 'aria-label': '自動レビュー' });
+    input.checked = on;
+    input.disabled = !qa;
+    input.addEventListener('change', () => saveAutoReview(tab, input.checked));
+    box.replaceChildren(h('label', {
+      class: 'switch',
+      title: qa ? '定期実行（と右上の「今すぐ実行」）で、このタブの PR をレビューするか。PR ごとのボタンは、OFF でもレビューします'
+        : 'サーバー経由（http://127.0.0.1:8765/）で開いたときだけ切り替えられます',
+    }, input, h('span', { class: 'track' }),
+    h('span', { text: on ? '自動レビュー ON' : '自動レビュー OFF（ボタンでだけレビュー）' })));
+  }
+
+  async function saveAutoReview(role, enabled) {
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-PRR-Token': qa.token },
+        body: JSON.stringify({ role, auto_review: enabled }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.message || `${res.status} ${res.statusText}`);
+      settings = body;
+      if (runNote && runNote.kind === 'error') runNote = null; // 前に出した失敗の案内を消す
+      updateRunUi();
+    } catch (e) {
+      runNote = { kind: 'error', text: `自動レビューを切り替えられませんでした: ${e.message || e}` };
+      updateRunUi();
+    }
+    applyAutoReview();
+    render();
   }
 
   function selectTab(id) {
@@ -914,9 +997,11 @@
     );
   }
 
-  // ---- 図解（レビュー結果の diagram を SVG に描く。外部のライブラリは読み込まない） ----
+  // ---- 図解（レビュー結果の diagram と class_tree を SVG に描く。外部のライブラリは読み込まない） ----
   const DIAGRAM_KIND = { class: 'クラス', module: 'モジュール', function: '関数', component: 'コンポーネント', table: 'テーブル', api: 'API', job: 'ジョブ', file: 'ファイル', other: '' };
   const DIAGRAM_EDGE = { calls: '呼び出す', inherits: '継承', includes: '取り込む', has: '持つ', uses: '使う', renders: '描画', reads: '読む', writes: '書く', other: '' };
+  // 家系図の辺。継承は白抜きの三角で分かるので、文字は付けない
+  const CLASS_EDGE = { inherits: '', includes: 'include', extends: 'extend', prepends: 'prepend' };
   const DIAGRAM_CHANGE = { added: '追加', modified: '変更', removed: '削除', unchanged: '変更なし' };
   const SVG_NS = 'http://www.w3.org/2000/svg';
   // SVG の要素は属性で組み立てる（文字列は textContent で入れる）
@@ -934,12 +1019,13 @@
   const blobUrl = (pr, sha, file, line) => safeUrl(`https://github.com/${data.org}/${pr.repo}/blob/${sha}/${file.split('/').map(encodeURIComponent).join('/')}${line ? `#L${line}` : ''}`);
   let diagramSeq = 0; // 矢印の marker の id を図ごとに分ける（同じページに図が複数あるため）
 
-  // 関係図の配置を決める（左から右へ流れる層状の配置）。外部のライブラリは使わない。
+  // 図の配置を決める（層に分けて並べる配置）。外部のライブラリは使わない。
   //   1. 閉路があれば、深さ優先探索で見つけた戻りの辺を逆向きに扱って外す
-  //   2. 最長経路で列（層）を決める（呼び出す側が左、呼ばれる側が右）
-  //   3. 隣の列とのつながりの平均位置で、列の中の並びを整える（交差を減らす）
-  // measure(text, font) は文字列の幅（px）を返す関数
-  function layoutDiagram(diagram, measure) {
+  //   2. 最長経路で層を決める（辺の始まりが手前の層、終わりが先の層）
+  //   3. 隣の層とのつながりの平均位置で、層の中の並びを整える（交差を減らす）
+  // measure(text, font) は文字列の幅（px）を返す関数。
+  // direction は層の並ぶ向き（'LR' は左から右、'TB' は上から下）。labels は辺の種類ごとに付ける文字
+  function layoutDiagram(diagram, measure, { direction = 'LR', labels = DIAGRAM_EDGE } = {}) {
     const seen = new Set();
     const nodes = ((diagram && diagram.nodes) || []).filter((nd) => nd && nd.id && !seen.has(nd.id) && seen.add(nd.id));
     const index = new Map(nodes.map((nd, i) => [nd.id, i]));
@@ -1001,11 +1087,10 @@
     }
 
     // 大きさと位置
-    const PAD = 12, NODE_H = 46, GAP_Y = 18, MARGIN = 16;
+    const PAD = 12, NODE_H = 46, MARGIN = 16, MAX_W = 280;
     const LABEL_FONT = '600 13px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
     const SUB_FONT = '11px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
     const EDGE_FONT = '11px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
-    const MAX_W = 280;
     const clipText = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
     // 箱に収まる幅で切る。文字数で切ると、名前空間付きの長いクラス名などが箱からはみ出す
     const fit = (text, font) => {
@@ -1015,20 +1100,24 @@
       while (s.length > 1 && measure(`${s}…`, font) > max) s = s.slice(0, -1);
       return `${s}…`;
     };
-    const edgeText = (e) => clipText([DIAGRAM_EDGE[e.kind], e.label].filter(Boolean).join(': '), 24);
-    // 列の間隔は、辺のラベルが収まる幅にする（狭いとラベルが両側のノードに隠れる）
-    const GAP_X = Math.min(200, Math.max(64, ...edges.map((e) => measure(edgeText(e), EDGE_FONT) + 32)));
+    // 呼び出しの辺は、呼ぶメソッドの名前だけを出す（「呼び出す:」が並ぶと読みにくい）。ほかの種類は、種類も付ける
+    const edgeText = (e) => clipText((e.kind === 'calls' && e.label ? [e.label] : [labels[e.kind], e.label]).filter(Boolean).join(': '), 24);
+    const tb = direction === 'TB';
+    // 層と層の間隔。左から右なら辺のラベルが収まる幅にする（狭いとラベルが両側の箱に隠れる）
+    const GAP_LAYER = tb ? 56 : Math.min(200, Math.max(64, ...edges.map((e) => measure(edgeText(e), EDGE_FONT) + 32)));
+    const GAP_IN = tb ? 24 : 18; // 同じ層の中の箱の間隔
     const boxes = nodes.map((nd, v) => {
       const label = fit(String(nd.label || nd.id), LABEL_FONT);
-      const file = String(nd.file || '').split('/').pop();
-      const sub = fit([DIAGRAM_KIND[nd.kind], file].filter(Boolean).join(' · '), SUB_FONT);
+      const where = nd.external ? 'ライブラリ' : String(nd.file || '').split('/').pop();
+      const sub = fit([DIAGRAM_KIND[nd.kind], where].filter(Boolean).join(' · '), SUB_FONT);
       const w = Math.min(MAX_W, Math.max(96, measure(label, LABEL_FONT), measure(sub, SUB_FONT)) + PAD * 2);
       // label は箱に収まるように切った名前。切る前の名前は fullLabel に残す（図の下の一覧とツールチップで使う）
       return { ...nd, fullLabel: String(nd.label || nd.id), label, sub, w, h: NODE_H, layer: layer[v] };
     });
 
-    // 辺の引き方。隣の列へ向かう辺は横向きの曲線にする。
-    // 列を飛ばす辺は間の列の箱より上を、左へ戻る辺は下を回す（まっすぐ引くと、間の列の箱や線に重なって見えなくなる）
+    // 辺の引き方。隣の層へ向かう辺は曲線でつなぐ。
+    // 層を飛ばす辺と、戻る辺は、間の層の箱の外側を回す（まっすぐ引くと、間の箱や線に重なって見えなくなる）。
+    // 左から右なら、飛ばす辺は上・戻る辺は下を回る。上から下なら、飛ばす辺は左・戻る辺は右を回る
     const routeOf = (e) => {
       const d = layer[index.get(e.to)] - layer[index.get(e.from)];
       return d === 1 ? 'next' : d > 1 ? 'over' : 'back';
@@ -1036,100 +1125,215 @@
     const ARC = 28, ARC_STEP = 14;
     const overs = edges.filter((e) => routeOf(e) === 'over').length;
     const backs = edges.filter((e) => routeOf(e) === 'back').length;
-    const top = MARGIN + (overs ? ARC + ARC_STEP * overs : 0);
+    // 上から下の図では、外側を回る辺のラベルを線のさらに外側に置くので、その幅も余白に足す
+    const outerLabel = (route) => (tb ? Math.max(0, ...edges.filter((e) => routeOf(e) === route && edgeText(e)).map((e) => measure(edgeText(e), EDGE_FONT) + 12)) : 0);
 
-    const colW = layers.map((col) => Math.max(...col.map((v) => boxes[v].w)));
-    const colH = layers.map((col) => col.length * NODE_H + (col.length - 1) * GAP_Y);
-    const maxH = Math.max(...colH);
-    let x = MARGIN;
+    // 座標は「層の向き（along）」と「層の中の向き（across）」で計算し、最後に x・y に割り当てる
+    const alongSize = (b) => (tb ? b.h : b.w);
+    const acrossSize = (b) => (tb ? b.w : b.h);
+    const layerSize = layers.map((col) => Math.max(...col.map((v) => alongSize(boxes[v]))));
+    const layerSpan = layers.map((col) => col.reduce((s, v) => s + acrossSize(boxes[v]), 0) + (col.length - 1) * GAP_IN);
+    const maxSpan = Math.max(...layerSpan);
+    const acrossStart = MARGIN + (overs ? ARC + ARC_STEP * overs + outerLabel('over') : 0);
+    let along = MARGIN;
+    const layerStart = [];
     layers.forEach((col, li) => {
-      let y = top + (maxH - colH[li]) / 2;
+      layerStart[li] = along;
+      let across = acrossStart + (maxSpan - layerSpan[li]) / 2;
       for (const v of col) {
-        Object.assign(boxes[v], { x: x + (colW[li] - boxes[v].w) / 2, y });
-        y += NODE_H + GAP_Y;
+        const b = boxes[v];
+        Object.assign(b, { a: along + (layerSize[li] - alongSize(b)) / 2, A: alongSize(b), c: across, C: acrossSize(b) });
+        across += b.C + GAP_IN;
       }
-      x += colW[li] + GAP_X;
+      along += layerSize[li] + GAP_LAYER;
     });
-    const width = x - GAP_X + MARGIN;
+    const alongTotal = along - GAP_LAYER + MARGIN;
+    const acrossTotal = acrossStart + maxSpan + MARGIN + (backs ? ARC + ARC_STEP * backs + outerLabel('back') : 0);
+    const xy = (a, c) => (tb ? [c, a] : [a, c]);
+    for (const b of boxes) [b.x, b.y] = xy(b.a, b.c);
 
-    // 2 つの列の間（両端を含む）にある箱
-    const between = (a, b) => layers.slice(Math.min(a, b), Math.max(a, b) + 1).flat().map((v) => boxes[v]);
+    // 2 つの層の間（両端を含む）にある箱
+    const between = (p, q) => layers.slice(Math.min(p, q), Math.max(p, q) + 1).flat().map((v) => boxes[v]);
+    // 層の間（箱の無い領域）の、箱に近い側（境目から 8〜14px）。層の間の中央は、隣の層への辺のラベルが使うので避ける。
+    // lane で辺ごとに少しずらす（同じ箱から出る辺が重なって 1 本に見えないように）
+    const gapAfter = (li, lane) => layerStart[li] + layerSize[li] + 8 + lane;
+    const gapBefore = (li, lane) => layerStart[li] - 8 - lane;
+    const P = ([a, c]) => xy(a, c).join(',');
+    const dist = (p, q) => Math.hypot(q[0] - p[0], q[1] - p[1]);
+    // 角を丸めた折れ線。同じ点が続くところは除く（長さ 0 の線分があると、ブラウザが矢印の向きを取り違える）
+    const polyline = (pts) => {
+      const q = pts.filter((pt, k) => k === 0 || dist(pts[k - 1], pt) > 0.5);
+      let d = `M${P(q[0])}`;
+      let cur = q[0];
+      for (let k = 1; k < q.length - 1; k++) {
+        const [a, b, c] = [q[k - 1], q[k], q[k + 1]];
+        const r = Math.min(10, dist(a, b) / 2, dist(b, c) / 2);
+        const p1 = [b[0] + (a[0] - b[0]) * r / dist(a, b), b[1] + (a[1] - b[1]) * r / dist(a, b)];
+        const p2 = [b[0] + (c[0] - b[0]) * r / dist(b, c), b[1] + (c[1] - b[1]) * r / dist(b, c)];
+        if (dist(cur, p1) > 0.5) d += ` L${P(p1)}`;
+        d += ` Q${P(b)} ${P(p2)}`;
+        cur = p2;
+      }
+      return `${d} L${P(q[q.length - 1])}`;
+    };
     let overNo = 0, backNo = 0;
-    const lines = edges.map((e) => {
+    const lines = edges.map((e, no) => {
       const s = boxes[index.get(e.from)], t = boxes[index.get(e.to)];
       const route = routeOf(e);
-      let p0, p1, p2, p3;
-      if (route === 'next') {
-        p0 = [s.x + s.w, s.y + s.h / 2];
-        p3 = [t.x, t.y + t.h / 2];
-        const dx = (p3[0] - p0[0]) / 2;
-        p1 = [p0[0] + dx, p0[1]];
-        p2 = [p3[0] - dx, p3[1]];
-      } else {
-        const boxesBetween = between(s.layer, t.layer);
-        const yy = route === 'over'
-          ? Math.min(...boxesBetween.map((b) => b.y)) - (ARC + ARC_STEP * overNo++)
-          : Math.max(...boxesBetween.map((b) => b.y + b.h)) + (ARC + ARC_STEP * backNo++);
-        const edgeY = (b) => (route === 'over' ? b.y : b.y + b.h);
-        p0 = [s.x + s.w / 2, edgeY(s)];
-        p3 = [t.x + t.w / 2, edgeY(t)];
-        p1 = [p0[0], yy];
-        p2 = [p3[0], yy];
-      }
-      const mid = [0, 1].map((i) => (p0[i] + 3 * p1[i] + 3 * p2[i] + p3[i]) / 8);
       const text = edgeText(e);
-      return {
-        ...e, route, text, tw: text ? measure(text, EDGE_FONT) + 8 : 0, lx: mid[0], ly: mid[1],
-        d: `M${p0.join(',')} C${p1.join(',')} ${p2.join(',')} ${p3.join(',')}`,
-      };
+      const tw = text ? measure(text, EDGE_FONT) + 8 : 0;
+      const sc = s.c + s.C / 2, tc = t.c + t.C / 2;
+      let d, mid, points = null;
+      if (route === 'next') {
+        // 層の境目まではまっすぐ伸ばし、曲がるのは層の間だけにする。
+        // ラベルは層の間の中央に置く（箱が層の中で細いとき、中点に置くと同じ層の太い箱に重なるため）
+        const from = s.a + s.A, to = t.a;
+        const q0 = layerStart[s.layer] + layerSize[s.layer], q3 = layerStart[t.layer];
+        const k = (q3 - q0) / 2;
+        // 箱が層いっぱいの大きさなら、境目までの線分は長さ 0 になるので出さない
+        d = `M${P([from, sc])}${q0 - from > 0.5 ? ` L${P([q0, sc])}` : ''}`
+          + ` C${P([q0 + k, sc])} ${P([q3 - k, tc])} ${P([q3, tc])}${to - q3 > 0.5 ? ` L${P([to, tc])}` : ''}`;
+        mid = [(q0 + q3) / 2, (sc + tc) / 2];
+      } else {
+        // 箱の層の向きの面から層の間へ出て、外側（cc）へ回り、外側に沿って進み、層の間を通って戻る。
+        // 線のいちばん外側（cc）は、間の層のどの箱よりも外にある。箱の横から直接外側へ出すと、
+        // 同じ層でそれより外にある箱を突き抜けるため、横へ動くのは層の間だけにする
+        const inside = between(s.layer, t.layer);
+        const over = route === 'over';
+        const cc = over
+          ? Math.min(...inside.map((b) => b.c)) - (ARC + ARC_STEP * overNo++)
+          : Math.max(...inside.map((b) => b.c + b.C)) + (ARC + ARC_STEP * backNo++);
+        const lane = (no % 4) * 2;
+        // 箱に出入りする位置は、中央から外側寄りにずらす（中央は隣の層への辺が使う）
+        const shift = (b) => (over ? -1 : 1) * Math.min(16, b.C / 4);
+        const sx = sc + shift(s), tx = tc + shift(t);
+        // over は先の層へ（後ろの面から出て、相手の前の面へ入る）、back は手前の層へ（前の面から出て、相手の後ろの面へ入る）
+        const out = over ? [s.a + s.A, gapAfter(s.layer, lane)] : [s.a, gapBefore(s.layer, lane)];
+        const into = over ? [gapBefore(t.layer, lane), t.a] : [gapAfter(t.layer, lane), t.a + t.A];
+        const pts = [[out[0], sx], [out[1], sx], [out[1], cc], [into[0], cc], [into[0], tx], [into[1], tx]];
+        d = polyline(pts);
+        points = pts.map(([a, c]) => xy(a, c));
+        // ラベルは外側の線の上に置く（上から下の図では、あとで線のさらに外側にそろえる）
+        mid = [(out[1] + into[0]) / 2, cc];
+      }
+      return { ...e, route, text, tw, mid, d, points };
     });
-    const height = top + maxH + MARGIN + (backs ? ARC + ARC_STEP * backs : 0);
+    // 上から下の図で外側を回る辺のラベルは、いちばん外側の線のさらに外側に縦一列にそろえる
+    // （それぞれの線の脇に置くと、ラベルの幅がほかの辺の線や箱にかかるため）
+    if (tb) {
+      // 外側の線の位置は、ラベルを動かす前に決めておく（動かしながら測ると、動かしたラベルの位置が混ざる）
+      const outer = (route, pick) => pick(...lines.filter((e) => e.route === route).map((e) => e.mid[1]));
+      const overEdge = overs ? outer('over', Math.min) : 0;
+      const backEdge = backs ? outer('back', Math.max) : 0;
+      for (const e of lines) {
+        if (e.route === 'over') e.mid[1] = overEdge - 4 - e.tw / 2;
+        if (e.route === 'back') e.mid[1] = backEdge + 4 + e.tw / 2;
+      }
+    }
+    // ラベルどうしが重なったら、重ならなくなるまでずらす。
+    // 隣の層への辺のラベルは層の間で層の中の向きに、外側を回る辺のラベルは層の向きに動かす（どちらも箱の無い所を動く）
+    const LABEL_H = 16;
+    const sizeOf = (e) => (tb ? [LABEL_H, e.tw] : [e.tw, LABEL_H]); // [層の向き, 層の中の向き]
+    const overlaps = (e, q) => [0, 1].every((k) => Math.abs(e.mid[k] - q.mid[k]) < (sizeOf(e)[k] + sizeOf(q)[k]) / 2 + 1);
+    const placed = [];
+    for (const e of lines.filter((x) => x.text).sort((x, y) => x.mid[0] - y.mid[0] || x.mid[1] - y.mid[1])) {
+      const axis = e.route === 'next' ? 1 : 0;
+      for (let guard = 0; guard < 100; guard++) {
+        const q = placed.find((x) => overlaps(e, x));
+        if (!q) break;
+        e.mid[axis] = q.mid[axis] + (sizeOf(e)[axis] + sizeOf(q)[axis]) / 2 + 2;
+      }
+      placed.push(e);
+    }
+    for (const e of lines) {
+      [e.lx, e.ly] = xy(e.mid[0], e.mid[1]);
+      delete e.mid;
+    }
+    // ずらしたラベルが収まるよう、必要なら右と下を広げる
+    let [width, height] = tb ? [acrossTotal, alongTotal] : [alongTotal, acrossTotal];
+    for (const e of lines.filter((x) => x.text)) {
+      width = Math.max(width, e.lx + e.tw / 2 + MARGIN);
+      height = Math.max(height, e.ly + LABEL_H / 2 + MARGIN);
+    }
     return { nodes: boxes, edges: lines, width, height };
   }
 
-  function diagramNode(pr, review) {
-    const dg = review.result && review.result.diagram;
-    const layout = dg && layoutDiagram(dg, measureText);
+  // レビュー結果の図の種類
+  //   diagram: 変更に関わるクラス・モジュールの関係（呼び出し・参照など）。左から右へ、呼び出す側が左
+  //   class_tree: 家系図（継承と include・extend・prepend）。上から下へ、親が上。
+  //     データの辺は「子 → 親」の向きなので、配置には「親 → 子」に向きを変えて渡し、矢印は線の始まり（親の側）に付ける
+  const DETAIL_WIDTH = 860; // 詳細の欄に図を出せる幅（.detail-inner の最大幅から、余白と枠を引いたもの）
+  const GRAPHS = {
+    diagram: { heading: '図解', aria: '変更の関係図', direction: 'LR', labels: DIAGRAM_EDGE, reverse: false },
+    class_tree: { heading: '家系図', aria: 'クラスの継承関係', direction: 'TB', labels: CLASS_EDGE, reverse: true },
+  };
+
+  function graphNode(pr, review, name) {
+    const spec = GRAPHS[name];
+    const dg = review.result && review.result[name];
+    if (!dg) return null;
+    const input = spec.reverse ? { ...dg, edges: (dg.edges || []).map((e) => e && { ...e, from: e.to, to: e.from }) } : dg;
+    let layout = layoutDiagram(input, measureText, { direction: spec.direction, labels: spec.labels });
     if (!layout) return null;
+    // 左から右で詳細の欄（約 860px）に収まらない図は、上から下でも並べてみて、幅がはっきり狭くなる方を使う
+    // （層が多い呼び出しの連鎖は、横に並べると縮んで文字が読めなくなるため）
+    if (spec.direction === 'LR' && layout.width > DETAIL_WIDTH) {
+      const vertical = layoutDiagram(input, measureText, { direction: 'TB', labels: spec.labels });
+      if (vertical.width < layout.width * 0.8) layout = vertical;
+    }
     const id = `dg${++diagramSeq}`;
     const edgeChange = (c) => (c === 'added' || c === 'removed' ? c : 'unchanged');
     const nodeChange = (c) => (c in DIAGRAM_CHANGE ? c : 'unchanged');
-    const markers = ['added', 'removed', 'unchanged'].map((c) => svg('marker', {
-      id: `${id}-${c}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse',
-    }, svg('path', { d: 'M0,0 L10,5 L0,10 z', class: `dg-arrow dg-e-${c}` })));
+    // 矢印の形: 関係図は塗りつぶしの矢印。家系図は、継承が白抜きの三角、include などが開いた矢印（UML と同じ）
+    const SHAPES = { arrow: 'M0,0 L10,5 L0,10 z', triangle: 'M0,0 L10,5 L0,10 z', open: 'M0,0 L10,5 L0,10' };
+    const shapeOf = (e) => (name !== 'class_tree' ? 'arrow' : e.kind === 'inherits' ? 'triangle' : 'open');
+    const markers = Object.entries(SHAPES).flatMap(([shape, d]) => ['added', 'removed', 'unchanged'].map((c) => svg('marker', {
+      id: `${id}-${shape}-${c}`, viewBox: '-1 -1 12 12', refX: 10, refY: 5, markerWidth: 9, markerHeight: 9, orient: 'auto-start-reverse',
+    }, svg('path', { d, class: `dg-arrow dg-arrow-${shape} dg-e-${c}` }))));
+    // 線を全部描いてから、ラベルを重ねる（後から描いた線がラベルを横切らないように）
     const edges = layout.edges.map((e) => {
       const c = edgeChange(e.change);
-      return svg('g', {},
-        svg('path', { d: e.d, class: `dg-edge dg-e-${c}`, 'marker-end': `url(#${id}-${c})` }),
-        e.text ? svg('rect', { x: e.lx - e.tw / 2, y: e.ly - 9, width: e.tw, height: 16, rx: 3, class: 'dg-elabel-bg' }) : null,
-        e.text ? svg('text', { x: e.lx, y: e.ly + 3.5, 'text-anchor': 'middle', class: 'dg-elabel' }, e.text) : null);
+      const mixin = name === 'class_tree' && e.kind !== 'inherits';
+      return svg('path', {
+        d: e.d, class: `dg-edge dg-e-${c}${mixin ? ' dg-mixin' : ''}`,
+        [spec.reverse ? 'marker-start' : 'marker-end']: `url(#${id}-${shapeOf(e)}-${c})`,
+      });
     });
+    const edgeLabels = layout.edges.filter((e) => e.text).map((e) => svg('g', {},
+      svg('rect', { x: e.lx - e.tw / 2, y: e.ly - 9, width: e.tw, height: 16, rx: 3, class: 'dg-elabel-bg' }),
+      svg('text', { x: e.lx, y: e.ly + 3.5, 'text-anchor': 'middle', class: 'dg-elabel' }, e.text)));
     const nodes = layout.nodes.map((nd) => {
       const c = nodeChange(nd.change);
-      const g = svg('g', { class: `dg-node dg-n-${c}` },
-        svg('title', {}, [nd.fullLabel, DIAGRAM_CHANGE[c], nd.file, nd.note].filter(Boolean).join('\n')),
+      const g = svg('g', { class: `dg-node dg-n-${c}${nd.external ? ' dg-ext' : ''}` },
+        svg('title', {}, [nd.fullLabel, DIAGRAM_CHANGE[c], nd.external ? 'ライブラリ・フレームワーク' : nd.file, nd.note].filter(Boolean).join('\n')),
         svg('rect', { x: nd.x, y: nd.y, width: nd.w, height: nd.h, rx: 6 }),
         svg('text', { x: nd.x + nd.w / 2, y: nd.y + 20, 'text-anchor': 'middle', class: 'dg-label' }, nd.label),
         nd.sub ? svg('text', { x: nd.x + nd.w / 2, y: nd.y + 36, 'text-anchor': 'middle', class: 'dg-sub' }, nd.sub) : null);
-      // ファイルが分かるノードは、押すと GitHub でそのファイルを開く
-      const url = nd.file ? blobUrl(pr, review.sha, nd.file) : null;
+      // ファイルが分かるノードは、押すと GitHub でそのファイルを開く（ライブラリのクラスは開かない）
+      const url = nd.file && !nd.external ? blobUrl(pr, review.sha, nd.file) : null;
       return url ? svg('a', { href: url, target: '_blank', rel: 'noopener' }, g) : g;
     });
     const notes = layout.nodes.filter((nd) => nodeChange(nd.change) !== 'unchanged' && nd.note);
     const chip = (c) => h('span', { class: `dg-chip dg-n-${c}`, text: DIAGRAM_CHANGE[c] });
+    const legendLine = (cls, text) => h('span', { class: 'dg-legend-edge' }, h('i', { class: `dg-line ${cls}` }), text);
+    const legend = name === 'class_tree'
+      ? [legendLine('dg-e-unchanged', '継承（白抜きの三角の先が親）'), legendLine('dg-e-unchanged dg-mixin', 'include・extend・prepend'),
+        h('span', { class: 'dg-legend-edge' }, h('i', { class: 'dg-box-ext' }), 'ライブラリ・フレームワーク')]
+      : [];
     return h('div', { class: 'section' },
-      h('h3', { text: dg.title ? `図解: ${dg.title}` : '図解' }),
+      h('h3', { text: dg.title ? `${spec.heading}: ${dg.title}` : spec.heading }),
       h('div', { class: 'diagram' },
         // 欄より広い図は 7 割までは縮めて収め、それでも収まらなければ横にスクロールする
         svg('svg', {
-          viewBox: `0 0 ${layout.width} ${layout.height}`, role: 'img', 'aria-label': dg.title || '変更の関係図',
+          viewBox: `0 0 ${layout.width} ${layout.height}`, role: 'img', 'aria-label': dg.title || spec.aria,
           style: `width: 100%; max-width: ${layout.width}px; min-width: ${Math.round(layout.width * 0.7)}px; height: auto`,
         },
-          svg('defs', {}, markers), edges, nodes)),
+          svg('defs', {}, markers), edges, edgeLabels, nodes)),
       h('div', { class: 'dg-legend' },
         ['added', 'modified', 'removed', 'unchanged'].map(chip),
-        h('span', { class: 'dg-legend-edge' }, h('i', { class: 'dg-line dg-e-added' }), 'この PR で増えた関係'),
-        h('span', { class: 'dg-legend-edge' }, h('i', { class: 'dg-line dg-e-removed' }), '無くなった関係')),
+        legendLine('dg-e-added', 'この PR で増えた関係'),
+        legendLine('dg-e-removed', '無くなった関係'),
+        legend),
       notes.length ? h('ul', { class: 'dg-notes' }, notes.map((nd) => h('li', {}, chip(nodeChange(nd.change)), h('code', { text: nd.fullLabel }), ' ', rich(nd.note)))) : null);
   }
 
@@ -1146,7 +1350,8 @@
           h('span', { class: `badge risk-${r.risk}`, text: RISK[r.risk] || r.risk }),
           r.risk_reason ? h('span', { class: 'sub' }, rich(r.risk_reason)) : null),
         h('ul', { class: 'points' }, points.map((t) => h('li', {}, rich(t))))),
-      diagramNode(pr, review),
+      graphNode(pr, review, 'diagram'),
+      graphNode(pr, review, 'class_tree'),
       myComments.length ? h('div', { class: 'section' },
         h('h3', { text: `自分の指摘への対応状況（${myComments.length} 件）` }),
         myComments.map((m) => myCommentNode(pr, review.sha, m))) : null,
@@ -1208,8 +1413,10 @@
 
     const parts = [head];
     const err = pr.last_error;
-    if (err && (pr.status === 'retrying' || pr.status === 'failed')) {
-      parts.push(h('div', { class: 'error', text: `${fmt(err.at)} 失敗（${err.attempts}/${data.max_attempts} 回目）: ${err.message}` }));
+    // 状態の注記は本来の状態（baseStatus）で決める（自動レビュー停止中の表示に置き換えた PR でも、失敗や古い結果であることは出す）
+    if (err && (pr.baseStatus === 'retrying' || pr.baseStatus === 'failed')) {
+      parts.push(h('div', { class: 'error', text: `${fmt(err.at)} 失敗（${err.attempts}/${data.max_attempts} 回目）: ${err.message}`
+        + (pr.status === 'auto_off' ? '（自動レビュー停止中のため、再試行しません）' : '') }));
     } else if (err && pr.status === 'reviewed' && err.sha === pr.latest.sha && new Date(err.at) > new Date(pr.latest.reviewed_at)) {
       // レビュー済みの push をボタンでレビューし直して失敗した。自動ではやり直さない
       parts.push(h('div', { class: 'error', text: `${fmt(err.at)} レビューし直しに失敗しました（表示は前の結果です）: ${err.message}` }));
@@ -1220,8 +1427,8 @@
     if (pr.latest) {
       parts.push(h('div', { class: 'review-head' },
         h('h2', { text: 'レビュー結果' }), levelCounts(pr.latest),
-        ['pending_update', 'outdated', 'settling'].includes(pr.status) ? h('span', { class: 'sub', text: '（古い push に対する結果です）' }) : null,
-        pr.status === 'pending_rerequest' ? h('span', { class: 'sub', text: '（再依頼前の結果です）' }) : null));
+        ['pending_update', 'outdated', 'settling'].includes(pr.baseStatus) ? h('span', { class: 'sub', text: '（古い push に対する結果です）' }) : null,
+        pr.baseStatus === 'pending_rerequest' ? h('span', { class: 'sub', text: '（再依頼前の結果です）' }) : null));
       parts.push(reviewBody(pr, pr.latest));
       if ((pr.older || []).length) {
         parts.push(keepOpen(h('details', { class: 'older' },
@@ -1272,6 +1479,7 @@
   function dotClass(pr) {
     if (!pr.active) return 'closed';
     if (pr.status === 'failed') return 'failed';
+    if (pr.status === 'auto_off') return 'paused';
     if (['pending', 'pending_update', 'pending_rerequest', 'retrying', 'settling', 'outdated'].includes(pr.status)) return 'waiting';
     return isConfirmed(pr) ? 'done' : 'unread';
   }
@@ -1310,6 +1518,7 @@
       c(unconfirmed(active).length, '未確認'),
       c(active.filter((p) => ['pending', 'pending_update', 'pending_rerequest', 'retrying'].includes(p.status)).length, 'レビュー待ち'),
       settling ? c(settling, '落ち着き待ち') : null,
+      active.some((p) => p.status === 'auto_off') ? c(active.filter((p) => p.status === 'auto_off').length, '自動停止中') : null,
       c(active.filter((p) => p.status === 'failed').length, '失敗'),
     ].filter(Boolean));
 
@@ -1327,7 +1536,7 @@
       listEl.append(h('div', { class: 'empty', text: prs.length ? '条件に合う PR はありません。' : currentTab().empty }));
     }
     // 「未確認」の件数は、タブの青い数字と同じ数え方（レビュー済みで、確認済みにしていない）
-    ['未確認', 'レビュー待ち', '確認済み', currentTab().inactiveLabel].forEach((label, g) => {
+    ['未確認', 'レビュー待ち・停止中', '確認済み', currentTab().inactiveLabel].forEach((label, g) => {
       const items = rows.filter((p) => groupOf(p) === g);
       if (!items.length) return;
       listEl.append(h('div', { class: 'group', text: `${label}（${items.length}）` }), ...items.map((p) => listItem(p, p === current)));
@@ -1364,6 +1573,11 @@
       updateRunUi();
       if (run.running) watchRun();
     }).catch(() => { /* 取れなくてもボタンは使える */ });
+    // ページを作った後に別のタブでスイッチを切り替えていることがあるので、今の設定を聞き直す
+    fetch('/api/settings', { headers: { 'X-PRR-Token': qa.token } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body) => { if (body) { settings = body; applyAutoReview(); render(); } })
+      .catch(() => { /* 取れなければ、ページを作ったときの設定のまま */ });
   }
 
   // ファイルは定期的に作り直されるので、タブに戻ってきたときに読み直す。

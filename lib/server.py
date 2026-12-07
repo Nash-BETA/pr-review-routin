@@ -7,6 +7,8 @@
   GET  /api/run   レビューの実行状況（定期実行・ボタンからの実行のどちらでも）を返す
   POST /api/run   レビューを今すぐ実行する（pr_review.py を起動する）。PR を指定するとその PR だけを、URL なら一覧に無い PR も個別にレビューする
   POST /api/remove 個別にレビューした PR を一覧から外す
+  GET  /api/settings  ページで切り替える設定（自動レビューの ON/OFF）を返す
+  POST /api/settings  自動レビューの ON/OFF を切り替える（レビュー依頼と自分の PR で別々）
 
 守り:
   - 127.0.0.1 にだけ bind する。ほかのマシンからは繋がらない
@@ -156,6 +158,7 @@ def describe_tool(block: dict) -> str:
 
 REVIEW_SCRIPT = m.ROOT / "lib" / "pr_review.py"
 _run_guard = threading.Lock()
+SETTINGS_LOCK = threading.Lock()  # 設定（data/settings.json）の保存を排他する
 _run_proc: subprocess.Popen | None = None  # このサーバーが起動した pr_review.py（動いている間だけ持つ）
 _run_target: str | None = None  # その対象の PR（すべてなら None）
 _run_last: dict | None = None  # このサーバーが最後に起動した実行の結果
@@ -345,6 +348,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not self.token_ok():
                 return self.send_text(403, "forbidden")
             return self.send_json(200, run_state())
+        if path == "/api/settings":
+            if not self.token_ok():
+                return self.send_text(403, "forbidden")
+            return self.send_json(200, m.load_settings())
         return self.send_text(404, "not found")
 
     # ---- POST ----
@@ -358,6 +365,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.handle_run()
         if self.path == "/api/remove":
             return self.handle_remove()
+        if self.path == "/api/settings":
+            return self.handle_settings()
         return self.send_text(404, "not found")
 
     def find_record(self, repo: str, number: int) -> dict | None:
@@ -410,6 +419,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        if target else "レビューの実行中です。終わったら結果を読み込みます")
             return self.send_json(409, {"message": message, "run": run_state()})
         return self.send_json(202, {"run": run_state(), "pid": pid})
+
+    def handle_settings(self) -> None:
+        """自動レビューの ON/OFF を切り替える。{"role": "reviewer" | "author", "auto_review": true | false}"""
+        try:
+            req = self.read_json()
+            rec_role, enabled = req["role"], req["auto_review"]
+        except (ValueError, KeyError):  # json.JSONDecodeError も ValueError に含まれる
+            return self.send_json(400, {"message": "リクエストの形が正しくありません"})
+        if rec_role not in m.AUTO_REVIEW_ROLES or not isinstance(enabled, bool):
+            return self.send_json(400, {"message": "リクエストの形が正しくありません"})
+        try:
+            # 読んで・変えて・書くので、2 つのスイッチを続けて押したときに片方の切り替えが消えないよう排他する
+            with SETTINGS_LOCK:
+                settings = m.save_auto_review(rec_role, enabled)
+        except OSError as e:
+            m.log(f"設定を保存できませんでした: {e}")
+            return self.send_json(500, {"message": f"保存できませんでした: {e}"})
+        m.log(f"自動レビューを切り替えました: {rec_role} → {'ON' if enabled else 'OFF'}")
+        return self.send_json(200, settings)
 
     def handle_remove(self) -> None:
         """個別に頼んだ PR を一覧から外す。依頼された PR・自分の PR は、GitHub の状態で決まるので外さない。"""

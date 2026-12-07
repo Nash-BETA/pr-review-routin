@@ -41,17 +41,61 @@
         "edges": {
           "type": "array",
           "maxItems": 24,
-          "description": "ノードどうしの関係。from → to は、呼び出す側 → 呼ばれる側、子クラス → 親クラスの向き",
+          "description": "ノードどうしの関係。from → to は、呼び出す側 → 呼ばれる側の向き。継承・include は class_tree に描く",
           "items": {
             "type": "object",
             "properties": {
               "from": { "type": "string", "description": "nodes の id" },
               "to": { "type": "string", "description": "nodes の id" },
-              "kind": { "type": "string", "enum": ["calls", "inherits", "includes", "has", "uses", "renders", "reads", "writes", "other"] },
+              "kind": { "type": "string", "enum": ["calls", "has", "uses", "renders", "reads", "writes", "other"] },
               "change": { "type": "string", "enum": ["added", "removed", "unchanged"] },
               "label": { "type": "string", "description": "補足（メソッド名など、15 字程度）。無ければ空文字" }
             },
             "required": ["from", "to", "kind", "change", "label"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["title", "nodes", "edges"],
+      "additionalProperties": false
+    },
+    "class_tree": {
+      "type": "object",
+      "description": "この PR で追加・変更・削除したクラス・モジュールの家系図（継承と include・extend・prepend）。継承や取り込みが変更に関わらなければ nodes と edges を空配列にする",
+      "properties": {
+        "title": { "type": "string", "description": "何の家系図か（1 行）。図が無ければ空文字" },
+        "nodes": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "変更したクラス・モジュールと、その祖先（フレームワーク・ライブラリの基底クラスまで）、影響が及ぶ子孫",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "description": "図の中だけで使う短い英数字（edges から参照する）" },
+              "label": { "type": "string", "description": "コード上の名前" },
+              "kind": { "type": "string", "enum": ["class", "module"] },
+              "change": { "type": "string", "enum": ["added", "modified", "removed", "unchanged"] },
+              "file": { "type": "string", "description": "定義のあるファイル（リポジトリのルートからの相対パス）。リポジトリの外なら空文字" },
+              "external": { "type": "boolean", "description": "フレームワーク・ライブラリのクラス・モジュール（リポジトリの外にある）なら true" },
+              "note": { "type": "string", "description": "何が変わったか（30 字程度）。unchanged なら空文字" }
+            },
+            "required": ["id", "label", "kind", "change", "file", "external", "note"],
+            "additionalProperties": false
+          }
+        },
+        "edges": {
+          "type": "array",
+          "maxItems": 24,
+          "description": "from が子（取り込む側）、to が親（取り込まれるモジュール）",
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": { "type": "string", "description": "子の id" },
+              "to": { "type": "string", "description": "親（取り込まれるモジュール）の id" },
+              "kind": { "type": "string", "enum": ["inherits", "includes", "extends", "prepends"] },
+              "change": { "type": "string", "enum": ["added", "removed", "unchanged"] }
+            },
+            "required": ["from", "to", "kind", "change"],
             "additionalProperties": false
           }
         }
@@ -107,6 +151,6 @@
       "description": "前回のレビューからの変化（1〜2 文）。前回が無ければ null"
     }
   },
-  "required": ["summary_points", "risk", "risk_reason", "diagram", "findings", "my_comments_status", "check_points", "good_points", "changes_since_previous"],
+  "required": ["summary_points", "risk", "risk_reason", "diagram", "class_tree", "findings", "my_comments_status", "check_points", "good_points", "changes_since_previous"],
   "additionalProperties": false
 }
