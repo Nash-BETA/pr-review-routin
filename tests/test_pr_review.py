@@ -288,5 +288,67 @@ class AutoReviewSwitchTest(RunHelpers):
         self.assertEqual(self.reviewed_numbers(), [1])
 
 
+class ExcludeBasesTest(Base):
+    def sync(self, bases: dict[int, str], exclude: list[str], *, requested: bool = False) -> tuple[int, int, int]:
+        """bases（番号 → ベースブランチ）の PR がオープン中のときの sync。requested なら依頼された PR、でなければ自分の PR。"""
+        def search(query):
+            return [("app", n) for n in bases] if ("review-requested:" in query) == requested else []
+
+        def gh_json(path):
+            if path.endswith("/requested_reviewers"):
+                return {"users": [{"login": "me"}], "teams": []}
+            return {**github_pr(SHA_A, bases.get(int(path.rsplit("/", 1)[1]), "staging")), "state": "open"}
+
+        with mock.patch.object(m, "EXCLUDE_BASES", exclude), mock.patch.object(m, "MY_PRS", True), \
+                mock.patch.object(m, "search_prs", search), mock.patch.object(m, "gh_json", gh_json), \
+                mock.patch.object(m, "gh_json_lines", lambda *a, **k: []):
+            return m.sync("me", [])
+
+    def record(self, number: int) -> dict:
+        return m.load_record(m.record_path("app", number))
+
+    def active_numbers(self) -> list[int]:
+        return sorted(r["number"] for _, r in m.all_records() if r["active"])
+
+    def test_only_exactly_matching_base_is_excluded(self):
+        bases = {1: "master", 2: "staging", 3: "staging2"}
+        for requested in (True, False):
+            with self.subTest(requested=requested):
+                counts = self.sync(bases, ["staging"], requested=requested)
+                self.assertEqual(counts, (2, 0, 0) if requested else (0, 2, 0))
+                self.assertEqual(self.active_numbers(), [1, 3])
+                self.assertFalse(m.record_path("app", 2).exists())
+
+    def test_default_excludes_nothing(self):
+        self.assertEqual(self.sync({1: "master", 2: "staging"}, []), (0, 2, 0))
+        self.assertEqual(self.active_numbers(), [1, 2])
+
+    def test_recorded_pr_is_marked_as_excluded_but_manual_stays(self):
+        self.make(1)
+        self.make(2, role=m.ROLE_MANUAL)
+        self.sync({1: "staging", 2: "staging"}, ["staging"])
+        self.assertEqual(self.active_numbers(), [2])
+        self.assertTrue(self.record(1)["excluded_base"])
+        self.assertEqual(self.record(1)["base"], "staging")
+        since = self.record(1)["inactive_since"]
+        with mock.patch.object(m, "now_iso", lambda: minutes_ago(-60)):  # 次の回でも、外れた時刻は変わらない
+            self.sync({1: "staging"}, ["staging"])
+        self.assertEqual(self.record(1)["inactive_since"], since)
+
+    def test_returning_from_excluded_base_is_not_a_rerequest(self):
+        self.sync({1: "master"}, ["staging"], requested=True)
+        rec = self.record(1)
+        rec["reviews"] = [{"sha": SHA_A, "reviewed_at": m.now_iso(), "result": {}}]
+        m.write_json(m.record_path("app", 1), rec)
+        self.sync({1: "staging"}, ["staging"], requested=True)
+        self.assertFalse(self.record(1)["active"])
+        self.sync({1: "master"}, ["staging"], requested=True)
+        rec = self.record(1)
+        self.assertTrue(rec["active"])
+        self.assertNotIn("excluded_base", rec)
+        self.assertEqual(rec["rerequest_count"], 0)
+        self.assertFalse(m.needs_review(rec))
+
+
 if __name__ == "__main__":
     unittest.main()

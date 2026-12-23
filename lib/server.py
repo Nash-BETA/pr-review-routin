@@ -405,7 +405,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if rec is None:
                 return self.send_json(404, {"message": "この PR の記録がありません"})
             if not rec.get("active"):
-                return self.send_json(409, {"message": "依頼が外れた PR・クローズした PR はレビューしません"})
+                return self.send_json(409, {"message": "依頼が外れた PR・クローズした PR・対象外のブランチ向けの PR はレビューしません（URL を貼れば個別にレビューできます）"})
         name = f"{target[0]}#{target[1]}" if target else None
         try:
             pid = start_run(name, add=add)

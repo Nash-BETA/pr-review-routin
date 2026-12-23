@@ -404,6 +404,8 @@
   };
   // 自分の PR・個別に頼んだ PR の inactive は「依頼が外れた」ではなく、クローズ（マージ）されたもの
   const statusLabel = (pr) => {
+    // 対象外のブランチ（PR_REVIEW_EXCLUDE_BASES）に向いた PR は、依頼中・オープン中でも一覧から外している
+    if (pr.status === 'inactive' && pr.excluded_base) return '対象外のブランチ向け';
     if (pr.status === 'inactive' && roleOf(pr) !== 'reviewer') return 'クローズ済み';
     // 自分の PR は、push が落ち着くまで自動ではレビューしない。いつからレビューするかを出す
     if (pr.status === 'settling' && pr.settle_until) return `push の落ち着き待ち（${fmt(pr.settle_until)} 以降にレビュー）`;
@@ -761,7 +763,7 @@
       return;
     }
     if (mine && mine.exit_code === EXIT.not_target) {
-      runNote = { kind: 'info', reload: true, text: '押した PR はレビューの対象になりませんでした（見つからない・クローズ・マージ済み、依頼が外れたなど）。' };
+      runNote = { kind: 'info', reload: true, text: '押した PR はレビューの対象になりませんでした（見つからない・クローズ・マージ済み、依頼が外れた、対象外のブランチ向けなど）。' };
       return;
     }
     if (mine && mine.exit_code !== 0) {
