@@ -6,7 +6,7 @@
   POST /api/ask   質問を受け取り、Claude の答えを 1 行 1 件の JSON で流しながら返す
   GET  /api/run   レビューの実行状況（定期実行・ボタンからの実行のどちらでも）を返す
   POST /api/run   レビューを今すぐ実行する（pr_review.py を起動する）。PR を指定するとその PR だけを、URL なら一覧に無い PR も個別にレビューする
-  POST /api/comment 自動レビューの指摘を、本人が直した文面で GitHub の PR にコメントする
+  POST /api/comment 自動レビューの指摘か、質問欄で Claude が書いた下書きを、本人が直した文面で GitHub の PR にコメントする
   POST /api/remove 個別にレビューした PR を一覧から外す
   GET  /api/settings  ページで切り替える設定（自動レビューの ON/OFF）を返す
   POST /api/settings  自動レビューの ON/OFF を切り替える（レビュー依頼と自分の PR で別々）
@@ -19,7 +19,7 @@
   - 答える Claude は自動レビューと同じ制限で動かす（作業ディレクトリのファイルを読むだけ。
     GitHub・ネットワーク・Bash には触れない）。PR に書き込む手段は持たない
   - PR に書き込むのは /api/comment だけ。本人がページで文面を確かめてボタンを押したときに、
-    記録にある指摘 1 件につきコメントを 1 件付ける。Claude や定期実行からは呼ばれない
+    記録にある指摘か下書き 1 件につきコメントを 1 件付ける。Claude や定期実行からは呼ばれない
 
 標準ライブラリだけで動く。詳しくは docs/2026-11-06_SPEC.md を参照。
 """
@@ -162,36 +162,54 @@ def gh_post(path: str, payload: dict) -> dict:
     return res
 
 
-def post_comment(rec: dict, sha: str, key: dict, place: str, body: str, *, account: str, again: bool = False) -> list[dict]:
-    """自動レビューの指摘 1 件を PR にコメントし、この PR の控えの一覧（最後が今回の分）を返す。
+def find_target(rec: dict, sha: str, key: dict) -> dict | None:
+    """投稿の元になったものを記録から探し、{"file", "line", "title", "qa"} で返す。無ければ None。
 
-    key（file・line・title）に合う指摘が、sha のレビューの記録にあるときだけ投稿する。
-    同じ指摘を投稿済み（投稿できたか分からないものも含む）なら、again のとき以外は断る。
+    自動レビューの指摘なら、sha のレビューにある、file・line・title が同じもの（qa は None）。
+    質問欄の下書きなら、key の qa が「<答えの時刻>#<何番目の下書きか>」。sha の会話にその答えがあることを確かめる。
+    """
+    qa = key.get("qa")
+    if qa is None:
+        findings = [f for r in rec.get("reviews", []) if r["sha"] == sha for f in r["result"].get("findings", [])]
+        finding = next((f for f in findings if all(f.get(k) == key.get(k) for k in ("file", "line", "title"))), None)
+        return finding and {"file": finding.get("file"), "line": finding.get("line"), "title": finding["title"], "qa": None}
+    file, line, title = key.get("file"), key.get("line"), key.get("title")
+    if not (isinstance(qa, str) and isinstance(file, str) and isinstance(title, str) and (line is None or type(line) is int and line > 0)):
+        return None
+    answers = [msg["at"] for c in load_qa(rec["repo"], rec["number"])["conversations"] if c["sha"] == sha
+               for msg in c["messages"] if msg["role"] == "assistant"]
+    return {"file": file, "line": line, "title": title[:200], "qa": qa} if qa.split("#", 1)[0] in answers else None
+
+
+def post_comment(rec: dict, sha: str, key: dict, place: str, body: str, *, account: str, again: bool = False) -> list[dict]:
+    """自動レビューの指摘か、質問欄の下書き 1 件を PR にコメントし、この PR の控えの一覧（最後が今回の分）を返す。
+
+    key に合う指摘か下書きが、sha の記録にあるときだけ投稿する（find_target）。
+    同じものを投稿済み（投稿できたか分からないものも含む）なら、again のとき以外は断る。
     account は、ページの確認に出したアカウント。今の gh のアカウントと違えば投稿しない。
 
     控えは投稿する前に state: "unknown" で書き、済んだら "posted" にする。途中でサーバーが止まったり
     返事が無かったりしても、投稿したかもしれないことが残り、気づかずにもう一度投稿することが無いように。
     """
     repo, number = rec["repo"], rec["number"]
-    findings = [f for r in rec.get("reviews", []) if r["sha"] == sha for f in r["result"].get("findings", [])]
-    finding = next((f for f in findings if all(f.get(k) == key.get(k) for k in ("file", "line", "title"))), None)
-    if finding is None:
-        raise CommentError(404, "この指摘の記録がありません（レビューし直しで置き換わった可能性があります）。投稿していません。文面を控えてから、ページを読み直してください")
-    if place == "line" and not (finding.get("file") and finding.get("line")):
-        raise CommentError(400, "行の分からない指摘は、投稿先を「PR 全体」にしてください")
+    target = find_target(rec, sha, key)
+    if target is None:
+        raise CommentError(404, "この指摘・下書きの記録がありません（レビューし直しで置き換わった可能性があります）。投稿していません。文面を控えてから、ページを読み直してください")
+    if place == "line" and not (target["file"] and target["line"]):
+        raise CommentError(400, "行の分からないものは、投稿先を「PR 全体」にしてください")
 
     lock = pr_lock(f"comment:{repo}#{number}")
     if not lock.acquire(blocking=False):
         raise CommentError(409, "この PR に別のコメントを投稿している途中です。終わってからもう一度押してください")
     try:
         saved = load_comments(repo, number)
-        same = {"sha": sha, "file": finding["file"], "line": finding["line"], "title": finding["title"]}
+        same = {"sha": sha, **target}
 
         def is_same(c: dict) -> bool:
             return all(c.get(k) == v for k, v in same.items())
 
         if not again and any(is_same(c) for c in saved):
-            raise CommentError(409, "この指摘は投稿済みか、投稿できたか分からないままです。GitHub の PR を見て確かめてください")
+            raise CommentError(409, "投稿済みか、投稿できたか分からないままです。GitHub の PR を見て確かめてください")
         try:
             actual = m.my_login()  # login() は起動中ずっと同じ値を返すので、切り替えに気づけない
         except (m.StepError, subprocess.SubprocessError) as e:
@@ -208,7 +226,7 @@ def post_comment(rec: dict, sha: str, key: dict, place: str, body: str, *, accou
             if place == "line":
                 # 行番号はレビューした push のものなので、その push に対して付ける（後の push で変わっていれば GitHub が outdated と出す）
                 res = gh_post(f"repos/{m.ORG}/{repo}/pulls/{number}/comments",
-                              {"body": body, "commit_id": sha, "path": finding["file"], "line": finding["line"], "side": "RIGHT"})
+                              {"body": body, "commit_id": sha, "path": target["file"], "line": target["line"], "side": "RIGHT"})
             else:
                 res = gh_post(f"repos/{m.ORG}/{repo}/issues/{number}/comments", {"body": body})
         except (CommentError, OSError) as e:
@@ -560,8 +578,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.send_json(202, {"run": run_state(), "pid": pid})
 
     def handle_comment(self) -> None:
-        """指摘を PR にコメントする。
-        {"repo", "number", "sha", "finding": {"file", "line", "title"}, "place": "line" | "pr", "body", "account", "again"}"""
+        """指摘か、質問欄の下書きを PR にコメントする。
+        {"repo", "number", "sha", "finding": {"file", "line", "title", "qa"（下書きのとき）}, "place": "line" | "pr", "body", "account", "again"}"""
         try:
             req = self.read_json()
             rec = self.find_record(str(req["repo"]), int(req["number"]))

@@ -111,6 +111,22 @@ class CommentTest(unittest.TestCase):
         self.post(SHA, KEY, "line", "b", again=True)
         self.assertEqual([c["state"] for c in s.load_comments("app", 1)], ["posted"])
 
+    def test_draft_from_conversation(self):
+        at = "2026-12-25T10:00:00+09:00"
+        m.write_json(s.qa_path("app", 1), {"repo": "app", "number": 1, "conversations": [
+            {"sha": SHA, "messages": [{"role": "user", "text": "q", "at": "x"}, {"role": "assistant", "text": "a", "at": at}]}]})
+        draft = {"file": "app/b.rb", "line": 7, "title": "d", "qa": f"{at}#0"}
+        self.post(SHA, draft, "line", "下書き")
+        self.assertEqual((self.calls[0][1]["path"], self.calls[0][1]["line"]), ("app/b.rb", 7))
+        self.assert_error(409, SHA, draft, "line", "b")
+        self.post(SHA, {**draft, "qa": f"{at}#1"}, "line", "2 つ目の下書き")  # 同じ答えの別の下書き
+        self.post(SHA, {**draft, "file": "", "line": None, "qa": f"{at}#2"}, "pr", "b")
+        self.assertEqual(len(self.calls), 3)
+        for bad in ({"qa": "other#0"}, {"qa": 1}, {"qa": "x#0"}, {"line": "7"}, {"line": True}, {"line": -1}, {"file": None}):
+            self.assert_error(404, SHA, {**draft, **bad}, "line", "b")
+        self.assert_error(404, "b" * 40, draft, "line", "b")
+        self.assertEqual(len(self.calls), 3)
+
     def test_not_posted_when_account_differs_or_record_cannot_be_written(self):
         with self.assertRaises(s.CommentError) as cm:
             self.post(SHA, KEY, "line", "b", account="other")
