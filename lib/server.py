@@ -2,10 +2,11 @@
 """PR 自動レビューのページを配信し、ページからの質問に Claude が答えるローカルサーバー。
 
   GET  /          結果ページ（out/index.html）に、この起動の合言葉（トークン）を埋め込んで返す
-  GET  /api/qa    保存済みの会話を返す
+  GET  /api/qa    保存済みの会話と、GitHub に投稿した指摘の控えを返す
   POST /api/ask   質問を受け取り、Claude の答えを 1 行 1 件の JSON で流しながら返す
   GET  /api/run   レビューの実行状況（定期実行・ボタンからの実行のどちらでも）を返す
   POST /api/run   レビューを今すぐ実行する（pr_review.py を起動する）。PR を指定するとその PR だけを、URL なら一覧に無い PR も個別にレビューする
+  POST /api/comment 自動レビューの指摘を、本人が直した文面で GitHub の PR にコメントする
   POST /api/remove 個別にレビューした PR を一覧から外す
   GET  /api/settings  ページで切り替える設定（自動レビューの ON/OFF）を返す
   POST /api/settings  自動レビューの ON/OFF を切り替える（レビュー依頼と自分の PR で別々）
@@ -17,6 +18,8 @@
   - Host ヘッダーが 127.0.0.1 / localhost でなければ拒否する（DNS リバインディング対策）
   - 答える Claude は自動レビューと同じ制限で動かす（作業ディレクトリのファイルを読むだけ。
     GitHub・ネットワーク・Bash には触れない）。PR に書き込む手段は持たない
+  - PR に書き込むのは /api/comment だけ。本人がページで文面を確かめてボタンを押したときに、
+    記録にある指摘 1 件につきコメントを 1 件付ける。Claude や定期実行からは呼ばれない
 
 標準ライブラリだけで動く。詳しくは docs/2026-11-06_SPEC.md を参照。
 """
@@ -49,6 +52,8 @@ QA_PROMPT_FILE = m.ROOT / "prompts" / "qa.md"
 TOKEN = secrets.token_urlsafe(32)
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 MAX_QUESTION_CHARS = 4000
+MAX_COMMENT_CHARS = 10000
+COMMENT_TIMEOUT_SEC = 60
 QA_TIMEOUT_SEC = 15 * 60
 
 _login: str | None = None
@@ -97,6 +102,132 @@ def all_conversations() -> dict[str, list]:
             for c in qa.get("conversations", [])
         ]
     return out
+
+
+# ---------------------------------------------------------------------------
+# GitHub への投稿（ページのボタン）
+# ---------------------------------------------------------------------------
+
+COMMENT_PLACES = ("line", "pr")  # 指摘の行 / PR 全体（会話欄）
+
+
+class CommentError(Exception):
+    """投稿しなかった・できなかった。status は HTTP の状態、文面はそのままページに出す。
+    unknown は投稿できたか分からないとき、login は確認に出したアカウントが違ったときの、実際のアカウント。"""
+
+    def __init__(self, status: int, message: str, *, unknown: bool = False, login: str | None = None) -> None:
+        super().__init__(message)
+        self.status, self.unknown, self.login = status, unknown, login
+
+
+def comments_path(repo: str, number: int) -> Path:
+    return m.COMMENTS_DIR / f"{repo}__{number}.json"
+
+
+def load_comments(repo: str, number: int) -> list[dict]:
+    path = comments_path(repo, number)
+    return json.loads(path.read_text(encoding="utf-8"))["comments"] if path.exists() else []
+
+
+def all_comments() -> dict[str, list]:
+    out = {}
+    for path in sorted(m.COMMENTS_DIR.glob("*.json")):
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        out[f"{saved['repo']}#{saved['number']}"] = saved["comments"]
+    return out
+
+
+def gh_post(path: str, payload: dict) -> dict:
+    """gh api を POST で呼ぶ。PR に書き込むのはここだけ（pr_review.gh_api は GET しか呼べない）。"""
+    unknown = "投稿できたか分かりません。二重に投稿しないよう、GitHub の PR を見て確かめてください"
+    try:
+        proc = subprocess.run(["gh", "api", "-X", "POST", "--input", "-", path], input=json.dumps(payload).encode("utf-8"),
+                              capture_output=True, timeout=COMMENT_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        raise CommentError(504, f"GitHub から返事がありませんでした。{unknown}", unknown=True) from None
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", "replace").strip()[:500]
+        m.log(f"投稿に失敗: {path}: {stderr} {proc.stdout.decode('utf-8', 'replace')[:500]}")
+        if "HTTP 422" in stderr and "line" in payload:
+            raise CommentError(422, f"この行にはコメントを付けられません（差分に含まれない行など）。投稿先を「PR 全体」にしてください（{stderr}）")
+        if "HTTP 4" in stderr:  # GitHub が断った。投稿されていない
+            raise CommentError(502, f"GitHub に断られました: {stderr}")
+        raise CommentError(502, f"{unknown}（{stderr}）", unknown=True)
+    try:
+        res = json.loads(proc.stdout)
+    except ValueError:
+        res = None
+    if not isinstance(res, dict):
+        raise CommentError(502, unknown, unknown=True)
+    return res
+
+
+def post_comment(rec: dict, sha: str, key: dict, place: str, body: str, *, account: str, again: bool = False) -> list[dict]:
+    """自動レビューの指摘 1 件を PR にコメントし、この PR の控えの一覧（最後が今回の分）を返す。
+
+    key（file・line・title）に合う指摘が、sha のレビューの記録にあるときだけ投稿する。
+    同じ指摘を投稿済み（投稿できたか分からないものも含む）なら、again のとき以外は断る。
+    account は、ページの確認に出したアカウント。今の gh のアカウントと違えば投稿しない。
+
+    控えは投稿する前に state: "unknown" で書き、済んだら "posted" にする。途中でサーバーが止まったり
+    返事が無かったりしても、投稿したかもしれないことが残り、気づかずにもう一度投稿することが無いように。
+    """
+    repo, number = rec["repo"], rec["number"]
+    findings = [f for r in rec.get("reviews", []) if r["sha"] == sha for f in r["result"].get("findings", [])]
+    finding = next((f for f in findings if all(f.get(k) == key.get(k) for k in ("file", "line", "title"))), None)
+    if finding is None:
+        raise CommentError(404, "この指摘の記録がありません（レビューし直しで置き換わった可能性があります）。投稿していません。文面を控えてから、ページを読み直してください")
+    if place == "line" and not (finding.get("file") and finding.get("line")):
+        raise CommentError(400, "行の分からない指摘は、投稿先を「PR 全体」にしてください")
+
+    lock = pr_lock(f"comment:{repo}#{number}")
+    if not lock.acquire(blocking=False):
+        raise CommentError(409, "この PR に別のコメントを投稿している途中です。終わってからもう一度押してください")
+    try:
+        saved = load_comments(repo, number)
+        same = {"sha": sha, "file": finding["file"], "line": finding["line"], "title": finding["title"]}
+
+        def is_same(c: dict) -> bool:
+            return all(c.get(k) == v for k, v in same.items())
+
+        if not again and any(is_same(c) for c in saved):
+            raise CommentError(409, "この指摘は投稿済みか、投稿できたか分からないままです。GitHub の PR を見て確かめてください")
+        try:
+            actual = m.my_login()  # login() は起動中ずっと同じ値を返すので、切り替えに気づけない
+        except (m.StepError, subprocess.SubprocessError) as e:
+            raise CommentError(502, f"gh のアカウントを確かめられなかったため、投稿していません: {e}") from None
+        if account != actual:
+            raise CommentError(409, f"gh のアカウントは {actual} です。投稿していません。このアカウントでよければ、もう一度押してください", login=actual)
+
+        def save(comments: list[dict]) -> None:
+            m.write_json(comments_path(repo, number), {"repo": repo, "number": number, "comments": comments})
+
+        comment = {**same, "place": place, "body": body, "url": None, "at": m.now_iso(), "state": "unknown"}
+        save([*saved, comment])  # 控えを書けなければ、投稿しない
+        try:
+            if place == "line":
+                # 行番号はレビューした push のものなので、その push に対して付ける（後の push で変わっていれば GitHub が outdated と出す）
+                res = gh_post(f"repos/{m.ORG}/{repo}/pulls/{number}/comments",
+                              {"body": body, "commit_id": sha, "path": finding["file"], "line": finding["line"], "side": "RIGHT"})
+            else:
+                res = gh_post(f"repos/{m.ORG}/{repo}/issues/{number}/comments", {"body": body})
+        except (CommentError, OSError) as e:
+            # OSError は gh を起動できなかったとき。投稿していないと分かっているので、控えを元に戻す
+            if not getattr(e, "unknown", False):
+                save(saved)
+            raise
+        # ここから先は投稿が済んでいるので、何が起きても失敗にはしない（失敗と出すと、もう一度投稿してしまう）
+        comment.update(url=res.get("html_url"), state="posted")
+        # 同じ指摘の「不明」は、本人が GitHub を確かめたうえで投稿し直したので消す
+        result = [*(c for c in saved if not (c.get("state") == "unknown" and is_same(c))), comment]
+        try:
+            save(result)
+            m.log(f"PR にコメントしました: {repo}#{number} {comment['url']}")
+        except Exception:  # noqa: BLE001 — 控えは "unknown" のまま残る
+            traceback.print_exc()
+        return result
+    finally:
+        lock.release()
 
 
 # ---------------------------------------------------------------------------
@@ -234,15 +365,19 @@ def wait_run(proc: subprocess.Popen, target: str | None) -> None:
 
 
 def remove_manual(repo: str, number: int) -> str:
-    """個別に頼んだ PR を一覧から外す（記録・質問の会話・質問用の作業ディレクトリを消す）。
+    """個別に頼んだ PR を一覧から外す（記録・質問の会話・投稿した指摘の控え・質問用の作業ディレクトリを消す）。
 
-    結果を "ok" / "busy"（レビューの実行中か、この PR の質問に答えている途中）/ "missing" / "not_manual" で返す。
+    結果を "ok" / "busy"（レビューの実行中か、この PR の質問に答えている・指摘を投稿している途中）/ "missing" / "not_manual" で返す。
     実行中の pr_review.py や質問への回答は記録や会話を書き戻すので、外したものが戻ってこないよう、
     どちらのロックも取ってから、記録を読み直して立場を確かめて消す。
     """
     me = login()  # 初回は gh を呼ぶので、ロックを取る前に済ませる（その間ほかの問い合わせを止めないため）
     qa_lock = pr_lock(f"{repo}#{number}")
+    comment_lock = pr_lock(f"comment:{repo}#{number}")
     if not qa_lock.acquire(blocking=False):
+        return "busy"
+    if not comment_lock.acquire(blocking=False):
+        qa_lock.release()
         return "busy"
     try:
         with _run_guard:
@@ -262,10 +397,12 @@ def remove_manual(repo: str, number: int) -> str:
                     return "not_manual"
                 path.unlink()
                 qa_path(repo, number).unlink(missing_ok=True)
+                comments_path(repo, number).unlink(missing_ok=True)
                 for work in m.QA_WORK_DIR.glob(f"{repo}__{number}__*"):
                     shutil.rmtree(work, ignore_errors=True)
                 m.render(me)  # ファイルで直接開いたときも、外したものが出ないようにする
     finally:
+        comment_lock.release()
         qa_lock.release()
     m.log(f"個別レビューから外しました: {repo}#{number}")
     return "ok"
@@ -343,7 +480,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/qa":
             if not self.token_ok():
                 return self.send_text(403, "forbidden")
-            return self.send_json(200, {"conversations": all_conversations()})
+            return self.send_json(200, {"conversations": all_conversations(), "comments": all_comments()})
         if path == "/api/run":
             if not self.token_ok():
                 return self.send_text(403, "forbidden")
@@ -363,6 +500,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.handle_ask()
         if self.path == "/api/run":
             return self.handle_run()
+        if self.path == "/api/comment":
+            return self.handle_comment()
         if self.path == "/api/remove":
             return self.handle_remove()
         if self.path == "/api/settings":
@@ -420,6 +559,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_json(409, {"message": message, "run": run_state()})
         return self.send_json(202, {"run": run_state(), "pid": pid})
 
+    def handle_comment(self) -> None:
+        """指摘を PR にコメントする。
+        {"repo", "number", "sha", "finding": {"file", "line", "title"}, "place": "line" | "pr", "body", "account", "again"}"""
+        try:
+            req = self.read_json()
+            rec = self.find_record(str(req["repo"]), int(req["number"]))
+            sha, key, place, body = req["sha"], req["finding"], req["place"], req["body"]
+        except (ValueError, KeyError, TypeError):  # json.JSONDecodeError も ValueError に含まれる
+            return self.send_json(400, {"message": "リクエストの形が正しくありません"})
+        if not isinstance(key, dict) or place not in COMMENT_PLACES or not isinstance(body, str):
+            return self.send_json(400, {"message": "リクエストの形が正しくありません"})
+        body = body.strip()
+        if not body or len(body) > MAX_COMMENT_CHARS:
+            return self.send_json(400, {"message": f"コメントは 1〜{MAX_COMMENT_CHARS} 文字で入力してください"})
+        if rec is None:
+            return self.send_json(404, {"message": "この PR の記録がありません"})
+        try:
+            comments = post_comment(rec, sha, key, place, body, account=str(req.get("account") or ""), again=req.get("again") is True)
+        except CommentError as e:
+            return self.send_json(e.status, {"message": str(e), "login": e.login})
+        except (OSError, ValueError, KeyError) as e:
+            # gh を起動できない・控えを読み書きできないなど。どちらも投稿する前に起きる
+            m.log(f"投稿できませんでした: {rec['repo']}#{rec['number']}\n{traceback.format_exc()}")
+            return self.send_json(500, {"message": f"投稿できませんでした: {e}"})
+        return self.send_json(200, {"comments": comments})
+
     def handle_settings(self) -> None:
         """自動レビューの ON/OFF を切り替える。{"role": "reviewer" | "author", "auto_review": true | false}"""
         try:
@@ -458,7 +623,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if result == "not_manual":
             return self.send_json(409, {"message": "一覧から外せるのは、URL を貼って個別にレビューした PR だけです"})
         if result == "busy":
-            return self.send_json(409, {"message": "レビューの実行中か、この PR の質問に答えている途中です。終わってからもう一度押してください"})
+            return self.send_json(409, {"message": "レビューの実行中か、この PR の質問に答えている・指摘を投稿している途中です。終わってからもう一度押してください"})
         return self.send_json(200, {"removed": f"{rec['repo']}#{rec['number']}"})
 
     def handle_ask(self) -> None:

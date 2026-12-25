@@ -6,7 +6,8 @@
   2. レビュー: claude -p を Read / Grep / Glob だけで動かし、結果を JSON で受け取る
   3. 生成: 保存した JSON から out/index.html を作り直す
 
-GitHub に触れるのは 1 の gh だけで、gh api は常に GET で呼ぶ。PR に書き込む処理はどこにも無い。
+GitHub に触れるのは 1 の gh だけで、gh api は常に GET で呼ぶ。このファイルに PR へ書き込む処理は無い
+（書き込むのは、本人がページのボタンで指摘を投稿したときの server.py だけ）。
 2 の claude には GitHub の認証情報もツールも渡さないので、PR にコメントや approve をする手段を持たない。
 
 設定はリポジトリの config/env（.gitignore で除外。例は config/env.example）。標準ライブラリだけで動く。
@@ -81,6 +82,8 @@ LOCK_FILE = DATA_DIR / ".lock"
 # 実行中の進み具合（どの PR をレビューしているか）。server.py が読んでページに出す。実行が終わったら消す
 RUN_STATUS_FILE = DATA_DIR / "run_status.json"
 QA_DATA_DIR = DATA_DIR / "qa"  # ページからの質問の会話（server.py が書く）
+# ページから GitHub に投稿した指摘の控え（server.py が書く。二重投稿を防ぎ、投稿済みと出すため）
+COMMENTS_DIR = DATA_DIR / "comments"
 # ページで切り替える設定（自動レビューの ON/OFF）。server.py が書き、定期実行が読む
 SETTINGS_FILE = DATA_DIR / "settings.json"
 OUT_HTML = ROOT / "out" / "index.html"
@@ -587,6 +590,7 @@ def deactivate_unseen(seen: set[str]) -> None:
         elif dt.datetime.fromisoformat(rec.get("inactive_since", now_iso())) < limit:
             path.unlink()
             (QA_DATA_DIR / path.name).unlink(missing_ok=True)
+            (COMMENTS_DIR / path.name).unlink(missing_ok=True)
 
 
 def sync(login: str, teams: list[str]) -> tuple[int, int, int]:
