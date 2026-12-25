@@ -6,7 +6,8 @@
   2. レビュー: claude -p を Read / Grep / Glob だけで動かし、結果を JSON で受け取る
   3. 生成: 保存した JSON から out/index.html を作り直す
 
-GitHub に触れるのは 1 の gh だけで、gh api は常に GET で呼ぶ。PR に書き込む処理はどこにも無い。
+GitHub に触れるのは 1 の gh だけで、gh api は常に GET で呼ぶ。このファイルに PR へ書き込む処理は無い
+（書き込むのは、本人がページのボタンで指摘を投稿したときの server.py だけ）。
 2 の claude には GitHub の認証情報もツールも渡さないので、PR にコメントや approve をする手段を持たない。
 
 設定はリポジトリの config/env（.gitignore で除外。例は config/env.example）。標準ライブラリだけで動く。
@@ -81,6 +82,8 @@ LOCK_FILE = DATA_DIR / ".lock"
 # 実行中の進み具合（どの PR をレビューしているか）。server.py が読んでページに出す。実行が終わったら消す
 RUN_STATUS_FILE = DATA_DIR / "run_status.json"
 QA_DATA_DIR = DATA_DIR / "qa"  # ページからの質問の会話（server.py が書く）
+# ページから GitHub に投稿した指摘の控え（server.py が書く。二重投稿を防ぎ、投稿済みと出すため）
+COMMENTS_DIR = DATA_DIR / "comments"
 # ページで切り替える設定（自動レビューの ON/OFF）。server.py が書き、定期実行が読む
 SETTINGS_FILE = DATA_DIR / "settings.json"
 OUT_HTML = ROOT / "out" / "index.html"
@@ -119,10 +122,14 @@ MY_PRS_SETTLE_MINUTES = int(os.environ.get("PR_REVIEW_MY_PRS_SETTLE_MIN", "30"))
 # 15 分ごとの起動は少しずれることがあるため、待ち時間をこの分だけ短く見る（ずれで 1 回分遅れないように）
 SETTLE_GRACE = dt.timedelta(minutes=2)
 
+# このブランチに向いた PR は、依頼された PR・自分の PR のどちらでも対象にしない（「:」区切り。完全一致。既定は無し）。
+# ステージング用のブランチなど、名前は組織ごとに違うので、コードには書かずに設定で渡す。URL を貼った個別レビューには効かない
+EXCLUDE_BASES = [b.strip() for b in os.environ.get("PR_REVIEW_EXCLUDE_BASES", "").split(":") if b.strip()]
+
 # PR ごとの記録が、どの立場で見つけたものか
 ROLE_REVIEWER = "reviewer"  # 自分か所属チームにレビュー依頼が来た PR
 ROLE_AUTHOR = "author"  # 自分が作成した PR
-ROLE_MANUAL = "manual"  # ページに URL を貼って、個別にレビューを頼んだ PR（依頼も来ておらず、自分の PR でもない）
+ROLE_MANUAL = "manual"  # ページに URL を貼って、個別にレビューを頼んだ PR（依頼された PR・自分の PR として一覧にあるものは除く）
 
 # 個別にレビューを頼むときに受け付ける PR の書き方
 PR_REF_PATTERNS = [
@@ -366,6 +373,22 @@ def search_prs(query: str) -> list[tuple[str, int]]:
     return [(item["repo"], int(item["number"])) for item in items]
 
 
+def exclude_by_base(path: Path, pr: dict) -> bool:
+    """対象にしないブランチ（EXCLUDE_BASES）に向いた PR なら True を返す。記録があれば、対象外として inactive にする。
+
+    GitHub の検索の -base: は前方一致で、staging を除くと staging2 向けまで消えるため、取得した PR で判定する。
+    個別に頼んだ PR の記録には触れない（個別レビューには効かせない）。
+    """
+    if pr["base"]["ref"] not in EXCLUDE_BASES:
+        return False
+    if path.exists():
+        rec = load_record(path)
+        if role(rec) != ROLE_MANUAL and not rec.get("excluded_base"):
+            rec.update({"base": pr["base"]["ref"], "active": False, "excluded_base": True, "inactive_since": now_iso()})
+            write_json(path, rec)
+    return True
+
+
 def new_record(repo: str, number: int, rec_role: str) -> dict:
     return {
         "repo": repo,
@@ -401,6 +424,7 @@ def apply_pr(rec: dict, pr: dict) -> None:
         "last_seen_at": now_iso(),
     })
     rec.pop("inactive_since", None)
+    rec.pop("excluded_base", None)
     # 今の head 以外の試行回数は不要
     rec["attempts"] = {k: v for k, v in rec.get("attempts", {}).items() if k == rec["head_sha"]}
 
@@ -409,9 +433,14 @@ def sync_requests(login: str, teams: list[str], seen: set[str]) -> int:
     """依頼中の PR を探して保存データを最新にする。見つけた記録のファイル名を seen に足す。"""
     # 作成者はレビュー依頼の対象にならないが、念のため自分の PR を除き、「自分の PR」と重ならないようにする
     found = search_prs(f"is:pr is:open org:{ORG} review-requested:{login} -author:{login}")
+    excluded = 0
 
     for repo, number in found:
+        path = record_path(repo, number)
         pr = gh_json(f"repos/{ORG}/{repo}/pulls/{number}")
+        if exclude_by_base(path, pr):
+            excluded += 1
+            continue
         requested = gh_json(f"repos/{ORG}/{repo}/pulls/{number}/requested_reviewers")
 
         via = []
@@ -430,7 +459,6 @@ def sync_requests(login: str, teams: list[str], seen: set[str]) -> int:
         mine = [r["submitted_at"] for r in reviews if (r.get("user") or "").lower() == login.lower() and r.get("submitted_at")]
         my_last_review_at = max(mine) if mine else None
 
-        path = record_path(repo, number)
         existed = path.exists()
         rec = load_record(path) if existed else new_record(repo, number, ROLE_REVIEWER)
         if existed and role(rec) == ROLE_MANUAL:
@@ -439,7 +467,8 @@ def sync_requests(login: str, teams: list[str], seen: set[str]) -> int:
         rec["role"] = ROLE_REVIEWER
         # my_last_review_at を持たない古い記録は、初めて見た扱いにする（再依頼とは判定しない）
         known = existed and "my_last_review_at" in rec
-        was_inactive = existed and not rec.get("active", True)
+        # 対象外のブランチから戻っただけ（ベースや設定の変更）なら、再依頼ではない
+        was_inactive = existed and not rec.get("active", True) and not rec.get("excluded_base")
         # 検索結果は少し遅れて更新されるため、レビューを出した直後に古い結果を拾うことがある。
         # 依頼先（requested_reviewers）に実際に自分かチームが入っているときだけ再依頼と判定する
         reviewed_since = (known and bool(via) and my_last_review_at is not None
@@ -458,7 +487,9 @@ def sync_requests(login: str, teams: list[str], seen: set[str]) -> int:
         write_json(path, rec)
         seen.add(path.name)
 
-    return len(found)
+    if excluded:
+        log(f"対象外のブランチ向けのため除いた、依頼された PR: {excluded} 件")
+    return len(found) - excluded
 
 
 def sync_my_prs(login: str, seen: set[str]) -> int:
@@ -467,18 +498,24 @@ def sync_my_prs(login: str, seen: set[str]) -> int:
     依頼された PR と違い、再依頼は無い。head が変わったらレビューし直す。
     """
     found = search_prs(f"is:pr is:open org:{ORG} author:{login}")
+    excluded = 0
     for repo, number in found:
         path = record_path(repo, number)
         if path.name in seen:  # 依頼された PR として扱ったものは重ねない（検索の時点で除いているので、通常は起きない）
             continue
         pr = gh_json(f"repos/{ORG}/{repo}/pulls/{number}")
+        if exclude_by_base(path, pr):
+            excluded += 1
+            continue
         rec = load_record(path) if path.exists() else new_record(repo, number, ROLE_AUTHOR)
         rec["role"] = ROLE_AUTHOR
         rec["requested_via"] = []
         apply_pr(rec, pr)
         write_json(path, rec)
         seen.add(path.name)
-    return len(found)
+    if excluded:
+        log(f"対象外のブランチ向けのため除いた、自分の PR: {excluded} 件")
+    return len(found) - excluded
 
 
 def sync_manual(seen: set[str]) -> int:
@@ -553,6 +590,7 @@ def deactivate_unseen(seen: set[str]) -> None:
         elif dt.datetime.fromisoformat(rec.get("inactive_since", now_iso())) < limit:
             path.unlink()
             (QA_DATA_DIR / path.name).unlink(missing_ok=True)
+            (COMMENTS_DIR / path.name).unlink(missing_ok=True)
 
 
 def sync(login: str, teams: list[str]) -> tuple[int, int, int]:
@@ -784,8 +822,8 @@ ROLE_PROMPTS = {
         "rules": "",
     },
     ROLE_MANUAL: {
-        # レビュー依頼は来ていないが、本人が読みたくて頼んだ PR。書き方は依頼された PR と同じにする
-        "intro": "あなたは {{LOGIN}} の代わりに、{{LOGIN}} が個別に頼んだ 1 件の Pull Request を下読みします（{{LOGIN}} にレビュー依頼は来ていません）。",
+        # 本人が読みたくて頼んだ PR。依頼が来ていない PR のほか、対象外のブランチに向いた PR もここに入る。書き方は依頼された PR と同じにする
+        "intro": "あなたは {{LOGIN}} の代わりに、{{LOGIN}} が個別に頼んだ 1 件の Pull Request を下読みします。",
         "rules": "",
     },
     ROLE_AUTHOR: {
@@ -896,7 +934,7 @@ def review_inputs_hash() -> str:
 def same_head_reviews(rec: dict):
     """同じリポジトリのほかの自分の PR で、同じ head を、今と同じ指示でレビューしたもの。(その PR, レビュー) を順に返す。
 
-    master 向けと deploy/staging 向けのように、同じブランチから base 違いの PR を作ると同じ差分を 2 回レビューするため。
+    master 向けと staging 向けのように、同じブランチから base 違いの PR を作ると同じ差分を 2 回レビューするため。
     使い回すのは自分の PR どうしだけ。依頼された PR・個別に頼んだ PR は指示が違い、自分の指摘への対応状況も PR ごとに違う。
     PR 本文やベースブランチの違いは見ないので、本文に関する指摘（確認ポイントなど）は元の PR のものが写る。
     """
@@ -1058,6 +1096,8 @@ def render(login: str = "", teams: list[str] | None = None) -> None:
             "role": role(rec),
             "requested_via": rec.get("requested_via", []),
             "active": rec.get("active", False),
+            # 対象外のブランチに向いているため一覧から外した PR
+            "excluded_base": rec.get("excluded_base", False),
             "head_sha": rec.get("head_sha"),
             "first_seen_at": rec.get("first_seen_at"),
             "requested_at": rec.get("requested_at") or rec.get("first_seen_at"),
@@ -1206,7 +1246,7 @@ def run_once(args: argparse.Namespace, started: str) -> int:
                        if f"{r['repo']}#{r['number']}" == args.only
                        and (needs_review(r) or (args.again and r.get("active")))]
             if not pending:
-                log(f"{args.only} はレビューの対象ではありません（依頼が外れた・クローズした・レビュー済み・push の落ち着き待ちなど）")
+                log(f"{args.only} はレビューの対象ではありません（依頼が外れた・クローズした・対象外のブランチ向け・レビュー済み・push の落ち着き待ちなど）")
         else:
             # 自動レビューを OFF にした立場の PR は、定期実行では claude でレビューしない（一覧の取り直しは続ける）。
             # 使い回しは利用枠を使わないので続ける（下のループで、使い回しだけを試す）

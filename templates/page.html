@@ -264,6 +264,11 @@
   .qa-status::before, .run-status.running::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 6px; animation: pulse 1s infinite alternate; }
   @keyframes pulse { from { opacity: .3; } to { opacity: 1; } }
   .qa textarea { width: 100%; min-height: 64px; margin-top: 8px; font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px; resize: vertical; }
+  .post { margin: 6px 0 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+  .post textarea { width: 100%; min-height: 110px; margin-top: 6px; font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px; resize: vertical; }
+  .draft { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--accent); border-radius: 6px; }
+  .draft-text { white-space: pre-wrap; margin: 4px 0; }
+  .post-place { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; }
   .qa-actions { display: flex; gap: 10px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
   .qa-actions .primary { background: var(--accent); color: var(--card); border: none; border-radius: 6px; padding: 4px 16px; font: inherit; cursor: pointer; }
   .qa-actions .primary:disabled { opacity: .5; cursor: default; }
@@ -404,6 +409,8 @@
   };
   // 自分の PR・個別に頼んだ PR の inactive は「依頼が外れた」ではなく、クローズ（マージ）されたもの
   const statusLabel = (pr) => {
+    // 対象外のブランチ（PR_REVIEW_EXCLUDE_BASES）に向いた PR は、依頼中・オープン中でも一覧から外している
+    if (pr.status === 'inactive' && pr.excluded_base) return '対象外のブランチ向け';
     if (pr.status === 'inactive' && roleOf(pr) !== 'reviewer') return 'クローズ済み';
     // 自分の PR は、push が落ち着くまで自動ではレビューしない。いつからレビューするかを出す
     if (pr.status === 'settling' && pr.settle_until) return `push の落ち着き待ち（${fmt(pr.settle_until)} 以降にレビュー）`;
@@ -428,6 +435,8 @@
   try { qa = JSON.parse(document.getElementById('qa-config').textContent); } catch { qa = null; }
   const prKey = (pr) => `${pr.repo}#${pr.number}`;
   let conversations = {};
+  let comments = {};       // GitHub に投稿した指摘の控え（PR ごと）
+  const posts = {};       // 開いている投稿欄（指摘ごと）: { text, place, sending, error }
   const drafts = {};      // 書きかけの質問
   const inflight = {};    // 答えを受け取っている途中の質問
   const qaErrors = {};
@@ -443,7 +452,11 @@
     if (!qa) return;
     try {
       const res = await fetch('/api/qa', { headers: { 'X-PRR-Token': qa.token } });
-      if (res.ok) conversations = (await res.json()).conversations || {};
+      if (res.ok) {
+        const body = await res.json();
+        conversations = body.conversations || {};
+        comments = body.comments || {};
+      }
     } catch { /* 取れなくても表示は続ける */ }
   }
 
@@ -456,12 +469,24 @@
     });
     return frag;
   }
-  function md(text) {
+  // onDraft は、Claude が書いた PR コメントの下書き（````comment <path>:<line> のブロック）を描く関数。無ければただの枠で出す
+  function md(text, onDraft) {
     const root = document.createDocumentFragment();
     const lines = String(text || '').split('\n');
     let list = null;
+    let draftCount = 0;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      const fence = line.match(/^\s*(`{3,})comment(?:\s+(\S.*?))?\s*$/);
+      if (fence) {
+        const buf = [];
+        const closed = (l) => /^\s*`+\s*$/.test(l) && l.trim().length >= fence[1].length;
+        for (i++; i < lines.length && !closed(lines[i]); i++) buf.push(lines[i]);
+        const draft = parseDraft(fence[2], buf.join('\n').trim(), draftCount++);
+        root.append(onDraft && draft.text ? onDraft(draft) : h('div', { class: 'draft' }, h('div', { class: 'draft-text', text: draft.text })));
+        list = null;
+        continue;
+      }
       if (line.trimStart().startsWith('```')) {
         const buf = [];
         for (i++; i < lines.length && !lines[i].trimStart().startsWith('```'); i++) buf.push(lines[i]);
@@ -481,6 +506,12 @@
       root.append(heading ? h('p', {}, h('strong', {}, inline(heading[1]))) : h('p', {}, inline(line)));
     }
     return root;
+  }
+
+  function parseDraft(where, text, index) {
+    const loc = String(where || '').replace(/`/g, '').replace(/^src\//, '');
+    const m = loc.match(/^(.+?):(\d+)(?:-\d+)?$/);
+    return { file: m ? m[1] : loc, line: m && Number(m[2]) > 0 ? Number(m[2]) : null, text, index, title: text.split('\n')[0].slice(0, 80) };
   }
 
   function streamNode(key) {
@@ -581,10 +612,10 @@
       return h('div', { class: 'qa' }, toggle, h('div', { class: 'qa-note' },
         '質問するには ', h('a', { href: 'http://127.0.0.1:8765/', text: 'http://127.0.0.1:8765/' }), ' で開いてください（サーバーが動いている必要があります）。'));
     }
-    const msgNode = (msg) => (msg.role === 'user'
+    const msgNode = (sha) => (msg) => (msg.role === 'user'
       ? h('div', { class: 'msg user' }, h('div', { class: 'who', text: `自分 ${fmt(msg.at)}` }), msg.text)
-      : h('div', { class: 'msg assistant' }, h('div', { class: 'who', text: `Claude ${fmt(msg.at)}` }), md(msg.text)));
-    const textarea = h('textarea', { placeholder: 'この PR について質問（⌘ + Enter で送信）', 'data-qa-input': key });
+      : h('div', { class: 'msg assistant' }, h('div', { class: 'who', text: `Claude ${fmt(msg.at)}` }), md(msg.text, (d) => draftNode(pr, sha, msg.at, d))));
+    const textarea = h('textarea', { placeholder: 'この PR について質問、または「〜とコメントして」と指示（⌘ + Enter で送信）', 'data-qa-input': key });
     textarea.value = drafts[key] || '';
     textarea.addEventListener('input', () => { drafts[key] = textarea.value; });
     textarea.addEventListener('keydown', (e) => {
@@ -595,18 +626,151 @@
     return h('div', { class: 'qa' }, toggle,
       older.length ? keepOpen(h('details', { class: 'older' },
         h('summary', { text: `前の push での会話（${older.length} 件）` }),
-        older.map((c) => h('div', {}, c.messages.map(msgNode)))), `${key}:older-qa`) : null,
-      current ? current.messages.map(msgNode) : null,
+        older.map((c) => h('div', {}, c.messages.map(msgNode(c.sha))))), `${key}:older-qa`) : null,
+      current ? current.messages.map(msgNode(current.sha)) : null,
       st ? h('div', { class: 'msg user' }, h('div', { class: 'who', text: '自分' }), st.question) : null,
       st ? streamNode(key) : null,
       qaErrors[key] ? h('div', { class: 'qa-error', text: qaErrors[key] }) : null,
       textarea,
-      h('div', { class: 'qa-actions' }, sendBtn, h('span', { class: 'qa-note', text: '答えは自分にだけ表示されます。PR には投稿されません。' })),
+      h('div', { class: 'qa-actions' }, sendBtn, h('span', { class: 'qa-note', text: '答えは自分にだけ表示されます。コメントの下書きは、「GitHub に投稿」を押して確認するまで投稿されません。' })),
     );
   }
 
-  // 質問を書きかけ・答えを受け取っている途中か。このときはページを読み直さない
-  const busy = () => Object.keys(inflight).length > 0 || Object.values(drafts).some((d) => d && d.trim());
+  // ---- 指摘を GitHub の PR に投稿する（server.py 経由で開いたときだけ使える） ----
+  // f は自動レビューの指摘か、質問欄で Claude が書いた下書き（qa に、どの答えの何番目かを持つ）
+  const postKey = (pr, sha, f) => JSON.stringify([prKey(pr), sha, f.file, f.line, f.title, f.qa || null]);
+  const postedOf = (pr, sha, f) => (comments[prKey(pr)] || [])
+    .filter((c) => c.sha === sha && c.file === f.file && c.line === f.line && c.title === f.title && (c.qa || null) === (f.qa || null));
+  // 同じファイルについて投稿したほかのコメント。push やレビューし直しで指摘の書き方が変わると、同じ指摘だと見分けられないので並べて見せる
+  const relatedOf = (pr, sha, f) => {
+    const same = postedOf(pr, sha, f);
+    return f.file ? (comments[prKey(pr)] || []).filter((c) => c.file === f.file && !same.includes(c)) : [];
+  };
+  const postedLabel = (c) => `${c.state === 'unknown' ? '投稿できたか不明（GitHub で確認）' : '投稿済み'} ${fmt(c.at)}`;
+  const postedNode = (pr, c, label) => {
+    const url = safeUrl(c.url) || safeUrl(pr.url);
+    return url ? h('a', { href: url, target: '_blank', rel: 'noopener', text: label }) : h('span', { text: label });
+  };
+  // コードの外にある @名前・#番号・<org>/<repo>#番号・PR や Issue の URL。GitHub ではメンション（通知）やほかの PR への参照になる
+  function mentionsIn(text) {
+    const plain = text.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ');
+    return [...new Set([...plain.matchAll(/(?:^|[^\w/.@#&])(@[a-z0-9][\w-]*(?:\/[\w-]+)?|(?:[\w-]+\/)?[\w.-]*#\d+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+)/gi)].map((x) => x[1]))];
+  }
+  let account = data.login || ''; // 投稿に使うアカウント。gh と違っていたらサーバーが教えてくれる
+  const placeText = (f, place) => (place === 'line' ? `${f.file}:${f.line}` : 'PR 全体（会話欄）');
+  // PR 全体に付けるときは、どこの話か分かるように場所を先頭に書く
+  const locPrefix = (f) => (f.file ? `\`${f.file}${f.line ? `:${f.line}` : ''}\`\n\n` : '');
+
+  function setPlace(f, st, place) {
+    const prefix = locPrefix(f);
+    if (place === 'pr' && !st.text.startsWith(prefix)) st.text = prefix + st.text;
+    if (place === 'line' && prefix && st.text.startsWith(prefix)) st.text = st.text.slice(prefix.length);
+    st.place = place;
+  }
+
+  function openPost(pr, sha, f) {
+    const text = f.qa ? f.text : [`[${f.level}] ${f.title}`, f.reason, f.suggestion].filter(Boolean).join('\n\n');
+    const st = { text, place: 'line', sending: false, error: '' };
+    if (!f.file || !f.line) setPlace(f, st, 'pr');
+    posts[postKey(pr, sha, f)] = st;
+    render();
+  }
+
+  async function sendPost(pr, sha, f) {
+    const key = postKey(pr, sha, f);
+    const st = posts[key];
+    const text = st.text.trim();
+    if (st.sending || !text) return;
+    const posted = postedOf(pr, sha, f);
+    const again = posted.length > 0;
+    const related = relatedOf(pr, sha, f).length;
+    const mentions = mentionsIn(text);
+    const question = posted.some((c) => c.state === 'unknown') ? '前の投稿が届いているかもしれません。GitHub の PR を確かめましたか？ もう一度投稿しますか？'
+      : again ? '投稿済みです。もう一度投稿しますか？' : 'GitHub に投稿しますか？';
+    if (!window.confirm(`${question}（相手に通知が届きます）\n\n`
+      + (related ? `注意: 同じファイルにコメントを ${related} 件投稿済みです\n` : '')
+      + (mentions.length ? `注意: メンションや参照になります: ${mentions.join(' ')}\n` : '')
+      + `PR: ${prKey(pr)} ${pr.title}\n投稿先: ${placeText(f, st.place)}\nアカウント: ${account || '（投稿の前に確かめます）'}\n\n${text}`)) return;
+    st.sending = true;
+    st.error = '';
+    render();
+    try {
+      const res = await fetch('/api/comment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-PRR-Token': qa.token },
+        body: JSON.stringify({
+          repo: pr.repo, number: pr.number, sha, finding: { file: f.file, line: f.line, title: f.title, qa: f.qa }, place: st.place, body: text, account, again,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (body.login) account = body.login;
+      if (res.status === 403) throw new Error('サーバーが再起動したため、投稿していません。文面を控えてから、ページを読み直してください。');
+      if (!res.ok) throw new Error(body.message || `${res.status} ${res.statusText}`);
+      // 足すのではなく置き換える（待っている間に取り直した「不明」の控えが残らないように）
+      comments[prKey(pr)] = body.comments;
+      delete posts[key];
+    } catch (e) {
+      // サーバーとの通信が切れたとき（TypeError）は、投稿が済んでいることがある
+      st.error = e instanceof TypeError
+        ? 'サーバーとの通信が切れました。投稿できたか分からないので、GitHub の PR を見て確かめてください。'
+        : `${e.message || e}`;
+      await loadConversations(); // 投稿済み・投稿できたか不明の控えを取り直す（読み直すと書いた文面が消えるため、ここで取る）
+      st.sending = false;
+    }
+    render();
+  }
+
+  // 投稿欄を開くボタンと、投稿済みの印
+  function postActions(pr, sha, f) {
+    const posted = postedOf(pr, sha, f);
+    return [
+      qa && !posts[postKey(pr, sha, f)]
+        ? h('button', { class: 'linkbtn', type: 'button', onclick: () => openPost(pr, sha, f) }, posted.length ? 'もう一度投稿する' : 'GitHub に投稿') : null,
+      ...posted.map((c) => postedNode(pr, c, postedLabel(c)))];
+  }
+
+  // 質問欄で Claude が書いた、PR コメントの下書き
+  function draftNode(pr, sha, at, d) {
+    const f = { ...d, qa: `${at}#${d.index}` };
+    return h('div', { class: 'draft' },
+      h('div', { class: 'fmeta' },
+        h('span', { text: 'コメントの下書き' }),
+        h('span', { class: 'loc', text: f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : 'PR 全体' }),
+        postActions(pr, sha, f)),
+      posts[postKey(pr, sha, f)] ? null : h('div', { class: 'draft-text', text: f.text }),
+      postPanel(pr, sha, f));
+  }
+
+  function postPanel(pr, sha, f) {
+    const key = postKey(pr, sha, f);
+    const st = posts[key];
+    if (!st) return null;
+    const textarea = h('textarea', { 'aria-label': 'GitHub に投稿する文面', disabled: st.sending });
+    textarea.value = st.text;
+    textarea.addEventListener('input', () => { st.text = textarea.value; });
+    const place = (id, label, disabled) => {
+      const radio = h('input', { type: 'radio', name: `place:${key}`, disabled: disabled || st.sending });
+      radio.checked = st.place === id;
+      radio.addEventListener('change', () => { setPlace(f, st, id); render(); });
+      return h('label', {}, radio, ` ${label}`);
+    };
+    const related = relatedOf(pr, sha, f);
+    return h('div', { class: 'post' },
+      related.length ? h('div', { class: 'qa-note' }, '同じファイルに投稿したコメント: ',
+        related.map((c) => h('div', {}, postedNode(pr, c, `${c.title}（${postedLabel(c)}）`)))) : null,
+      h('div', { class: 'post-place' },
+        place('line', f.file && f.line ? `この行（${placeText(f, 'line')}）` : 'この行（行が分からないため選べません）', !f.file || !f.line),
+        place('pr', placeText(f, 'pr'), false)),
+      textarea,
+      st.error ? h('div', { class: 'qa-error', text: st.error }) : null,
+      h('div', { class: 'qa-actions' },
+        h('button', { class: 'primary', type: 'button', disabled: st.sending, onclick: () => sendPost(pr, sha, f) }, st.sending ? '投稿しています' : 'GitHub に投稿'),
+        h('button', { class: 'linkbtn', type: 'button', disabled: st.sending, onclick: () => { delete posts[key]; render(); } }, 'やめる'),
+        h('span', { class: 'qa-note', text: '押すと確認が出ます。' })));
+  }
+
+  // 質問や投稿する文面を書きかけ・答えを受け取っている途中か。このときはページを読み直さない
+  const busy = () => Object.keys(inflight).length > 0 || Object.keys(posts).length > 0 || Object.values(drafts).some((d) => d && d.trim());
 
   // ---- 今すぐ実行（server.py 経由で開いたときだけ使える） ----
   // 実行の状況はサーバーに聞く。定期実行が動いている間も、ボタンは押せなくする
@@ -761,7 +925,7 @@
       return;
     }
     if (mine && mine.exit_code === EXIT.not_target) {
-      runNote = { kind: 'info', reload: true, text: '押した PR はレビューの対象になりませんでした（見つからない・クローズ・マージ済み、依頼が外れたなど）。' };
+      runNote = { kind: 'info', reload: true, text: '押した PR はレビューの対象になりませんでした（見つからない・クローズ・マージ済み、依頼が外れた、対象外のブランチ向けなど）。' };
       return;
     }
     if (mine && mine.exit_code !== 0) {
@@ -777,7 +941,7 @@
       return;
     }
     if (!busy()) { location.reload(); return; }
-    runNote = { kind: 'info', text: 'レビューが終わりました。読み直すと結果を表示します（書きかけの質問は消えます）。', reload: true };
+    runNote = { kind: 'info', text: 'レビューが終わりました。読み直すと結果を表示します（書きかけの質問や、投稿前の文面は消えます）。', reload: true };
   }
 
   function runButton(pr) {
@@ -795,13 +959,13 @@
     return h('button', {
       // 質問に答えている途中は外せない（サーバーも断る）
       class: 'linkbtn', type: 'button', 'data-run-btn': '', disabled: run.running || !!inflight[prKey(pr)],
-      title: '個別レビューの一覧から外します（レビュー結果と質問の会話も消えます）',
+      title: '個別レビューの一覧から外します（レビュー結果・質問の会話・投稿済みの印も消えます）',
       onclick: () => removePr(pr),
     }, '一覧から外す');
   }
 
   async function removePr(pr) {
-    if (!window.confirm(`${prKey(pr)} を個別レビューの一覧から外しますか？\nレビュー結果と質問の会話も消えます。`)) return;
+    if (!window.confirm(`${prKey(pr)} を個別レビューの一覧から外しますか？\nレビュー結果・質問の会話・投稿済みの印も消えます（GitHub のコメントは残ります）。`)) return;
     try {
       const res = await fetch('/api/remove', {
         method: 'POST',
@@ -817,6 +981,7 @@
     }
     // ページは読み直さずに、その PR だけを消す（書きかけの質問を消さないため）
     data.prs = data.prs.filter((p) => prKey(p) !== prKey(pr));
+    for (const key of Object.keys(posts)) if (JSON.parse(key)[0] === prKey(pr)) delete posts[key];
     setupFilters();
     render();
   }
@@ -979,9 +1144,11 @@
       h('div', { class: 'fmeta' },
         url ? h('a', { href: url, target: '_blank', rel: 'noopener', title: file, text: loc }) : h('span', { class: 'loc', title: file, text: loc }),
         f.category ? h('span', { class: 'cat', text: f.category }) : null,
-        h('button', { class: 'linkbtn', type: 'button', onclick: () => askAbout(pr, f, index) }, 'これについて聞く')),
+        h('button', { class: 'linkbtn', type: 'button', onclick: () => askAbout(pr, f, index) }, 'これについて聞く'),
+        postActions(pr, sha, f)),
       h('div', { class: 'reason' }, rich(f.reason)),
       f.suggestion ? h('div', { class: 'suggestion' }, h('span', { class: 'arrow', text: '→ ' }), rich(f.suggestion)) : null,
+      postPanel(pr, sha, f),
     );
   }
 
